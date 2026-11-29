@@ -1,0 +1,681 @@
+
+const BOT_CFG_FILE = './bot_config.json';
+const BANNER_FILE = './banner.jpg';
+function loadBotCfg() {
+    try { return JSON.parse(fs.readFileSync(BOT_CFG_FILE, 'utf8')); }
+    catch { return { name: 'GABRIEL BOT' }; }
+}
+function saveBotCfg(cfg) {
+    fs.writeFileSync(BOT_CFG_FILE, JSON.stringify(cfg, null, 2));
+}
+
+
+// === SISTEMA DE PERMISOS Y GRUPOS PROGRAMADOS ===
+const OWNERS = ['573206036505', '584125891414'];
+const ALLOWED_FILE = './allowed_users.json';
+const GROUPS_FILE = './groups_config.json';
+
+function loadAllowed() {
+    try { return JSON.parse(fs.readFileSync(ALLOWED_FILE, 'utf8')); } catch { return []; }
+}
+function saveAllowed(list) {
+    fs.writeFileSync(ALLOWED_FILE, JSON.stringify([...new Set(list)], null, 2));
+}
+function loadGroupsCfg() {
+    try { return JSON.parse(fs.readFileSync(GROUPS_FILE, 'utf8')); }
+    catch { return { groups: [], message: '', currentBlock: 0 }; }
+}
+function saveGroupsCfg(cfg) {
+    fs.writeFileSync(GROUPS_FILE, JSON.stringify(cfg, null, 2));
+}
+function cleanNum(jid) {
+    return String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+}
+function getSenderNums(msg) {
+    const k = msg.key || {};
+    const nums = new Set();
+    const rawJids = [k.participant, k.participantAlt, k.remoteJid, k.remoteJidAlt].filter(Boolean);
+    let lidMapObj = {};
+    try { lidMapObj = JSON.parse(fs.readFileSync('./lid_map.json', 'utf8')); } catch {}
+    for (const j of rawJids) {
+        if (!j.endsWith('@g.us') && !j.endsWith('@newsletter')) {
+            const n = cleanNum(j);
+            if (n) nums.add(n);
+            if (lidMapObj[j]) {
+                const mapped = cleanNum(lidMapObj[j]);
+                if (mapped) nums.add(mapped);
+            }
+        }
+    }
+    return [...nums];
+}
+function isOwner(msg) {
+    if (msg.key?.fromMe) return true;
+    return getSenderNums(msg).some(n => OWNERS.includes(n));
+}
+function isAuthorized(msg) {
+    if (isOwner(msg)) return true;
+    const allowed = loadAllowed();
+    return getSenderNums(msg).some(n => allowed.includes(n));
+}
+
+if (!global.__groupSchedulerStarted) {
+    global.__groupSchedulerStarted = true;
+    setInterval(async () => {
+        const s = global.__activeSock;
+        if (!s) return;
+        const cfg = loadGroupsCfg();
+        if (!cfg.message || !cfg.groups.length) return;
+
+        const totalBlocks = Math.ceil(cfg.groups.length / 5);
+        if (cfg.currentBlock >= totalBlocks) cfg.currentBlock = 0;
+
+        const start = cfg.currentBlock * 5;
+        const blockGroups = cfg.groups.slice(start, start + 5);
+        console.log(`[SCHEDULER] Enviando mensaje al Bloque ${cfg.currentBlock + 1}/${totalBlocks} (${blockGroups.length} grupos)`);
+
+        for (const g of blockGroups) {
+            try {
+                await s.sendMessage(g.id, { text: cfg.message });
+                await new Promise(r => setTimeout(r, 2000));
+            } catch (e) {
+                console.error('[SCHEDULER] Error enviando a', g.name, e.message);
+            }
+        }
+
+        cfg.currentBlock = (cfg.currentBlock + 1) % totalBlocks;
+        saveGroupsCfg(cfg);
+    }, 60 * 60 * 1000); // Cada 1 hora
+}
+
+const recentAudioStickers = new Map();
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } = require('@itsliaaa/baileys');
+const pino = require('pino');
+const fs = require('fs');
+const readline = require('readline');
+
+const MAP_FILE = './lid_map.json';
+const CHANNELS_FILE = './channels.json';
+
+let lidMap = fs.existsSync(MAP_FILE) ? JSON.parse(fs.readFileSync(MAP_FILE, 'utf8')) : {};
+let channels = fs.existsSync(CHANNELS_FILE) ? JSON.parse(fs.readFileSync(CHANNELS_FILE, 'utf8')) : [];
+
+function saveChannels() {
+    fs.writeFileSync(CHANNELS_FILE, JSON.stringify(channels, null, 2));
+}
+
+function cleanId(id) {
+    if (!id) return null;
+    return id.split(':')[0] + '@' + id.split('@')[1];
+}
+
+function saveMap(lid, jid) {
+    const cLid = cleanId(lid);
+    const cJid = cleanId(jid);
+    if (cLid?.endsWith('@lid') && cJid?.endsWith('@s.whatsapp.net')) {
+        if (lidMap[cLid] !== cJid) {
+            lidMap[cLid] = cJid;
+            fs.writeFileSync(MAP_FILE, JSON.stringify(lidMap, null, 2));
+        }
+    }
+}
+
+const askQuestion = (text) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    return new Promise((resolve) => rl.question(text, (ans) => { rl.close(); resolve(ans); }));
+};
+
+async function startBot() {
+    const { state, saveCreds } = await useMultiFileAuthState('./auth_info');
+    const { version } = await fetchLatestBaileysVersion();
+
+    const sock = makeWASocket({
+        version,
+        logger: pino({ level: 'silent' }),
+        auth: state,
+        browser: ['Ubuntu', 'Chrome', '20.0.04']
+    });
+
+    if (!sock.authState.creds.registered) {
+        const phoneNumber = await askQuestion('\nIngresa tu numero con codigo de pais sin + ni espacios: ');
+        const cleanNumber = phoneNumber.replace(/[^0-9]/g, '');
+        setTimeout(async () => {
+            const code = await sock.requestPairingCode(cleanNumber);
+            console.log(`\n>>> TU CODIGO DE VINCULACION: ${code} <<<\n`);
+        }, 3000);
+    }
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
+        if (connection === 'close') {
+            const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
+            if (shouldReconnect) startBot();
+        } else if (connection === 'open') {
+            console.log('\n[OK] Bot conectado con soporte de LIDs, Stickers con sonido y Audios en Canales.\n');
+        }
+    });
+
+    // Mapeo de contactos y LIDs
+    const handleContacts = (contacts) => {
+        for (const c of contacts || []) {
+            if (c.lid && c.id) saveMap(c.lid, c.id);
+            if (c.lid && c.phoneNumber) saveMap(c.lid, c.phoneNumber);
+        }
+    };
+    sock.ev.on('messaging-history.set', ({ contacts }) => handleContacts(contacts));
+    sock.ev.on('contacts.upsert', handleContacts);
+    sock.ev.on('contacts.update', handleContacts);
+
+    global.__activeSock = sock;
+    sock.ev.on("messages.upsert", ({ messages }) => {
+        for (const m of messages || []) {
+            const inner = m?.message?.ephemeralMessage?.message || m?.message;
+            if (inner?.audioStickerMessage) {
+                recentAudioStickers.set(m.key.id, inner.audioStickerMessage); if (recentAudioStickers.size > 50) recentAudioStickers.delete(recentAudioStickers.keys().next().value);
+                            }
+        }
+    });
+    sock.ev.on("messages.upsert", async ({ messages }) => {
+        for (const msg of messages) {
+            const k = msg.key || {};
+            if (k.participant && k.participantAlt) {
+                saveMap(k.participant, k.participantAlt);
+                saveMap(k.participantAlt, k.participant);
+            }
+            if (k.remoteJid && k.remoteJidAlt) {
+                saveMap(k.remoteJid, k.remoteJidAlt);
+                saveMap(k.remoteJidAlt, k.remoteJid);
+            }
+        }
+
+        const msg = messages[0];
+        if (!msg?.message) return;
+
+        const remoteJid = msg.key.remoteJid;
+        const text = (msg.message.conversation || msg.message.extendedTextMessage?.text || msg.message.imageMessage?.caption || '').trim();
+        const lower = text.toLowerCase();
+
+        
+        // === COMANDO: !menu (público para cualquiera) ===
+        if (lower === '!menu') {
+            const botName = loadBotCfg().name || 'GABRIEL BOT';
+            const menuText = `*MENÚ DE ${botName.toUpperCase()}*
+
+👑*CANALES:*
+
+• *!canales* 
+> Ver lista de canales registrados.
+• *!aggcanal <enlace>*
+> Agregar un canal a la lista.
+• *!delcanal <enlace>* 
+> Quitar un canal de la lista.
+• *!stsubir* 
+> Sube el sticker normal o con sonido a tus canales.
+• *!subiraudio* 
+> Sube el audio a tus canales.
+• *!id* 
+> Saca el número, el JID y el LID de un usuario.
+
+*👥 GRUPOS PROMOCIÓN:*
+
+• *!grupos* 
+> Ver los bloques de grupos y el mensaje activo.
+• *!agggrupo <enlace>*
+> Unirse y añadir un grupo al bloque disponible.
+• *!delgrupo <enlace>* 
+> Eliminar un grupo y reordenar los bloques.
+• *!mensaje <texto>* 
+> Guardar el mensaje que se enviará cada hora.
+• *!delmensaje* 
+> Borrar el mensaje programado y pausar envíos.
+
+*🪪 PERMISOS Y DISEÑO (OWNER):*
+
+• *!promover <número o @mención>* 
+> Autorizar a alguien para usar el bot.
+• *!remover <número o @mención>* 
+> Quitar permiso a un usuario.
+• *!newbanner* 
+> Cambiar la imagen del menú (respondiendo o enviando una foto).
+• *!nombre <texto>* 
+> Cambiar el nombre del bot en el menú.
+
+© ${botName.toUpperCase()} 2027`;
+
+            if (fs.existsSync(BANNER_FILE)) {
+                return sock.sendMessage(remoteJid, { image: fs.readFileSync(BANNER_FILE), caption: menuText }, { quoted: msg });
+            }
+            return sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
+        }
+
+        // === FILTRO DE PERMISOS PARA TODOS LOS DEMÁS COMANDOS ===
+        if (lower.startsWith('!') && !isAuthorized(msg)) {
+            return;
+        }
+
+        
+        // === COMANDO: !nombre <texto> (Solo Owner) ===
+        if (lower.startsWith('!nombre')) {
+            if (!isOwner(msg)) {
+                return sock.sendMessage(remoteJid, { text: 'Solo el Owner puede cambiar el nombre del bot.' }, { quoted: msg });
+            }
+            const nuevoNombre = text.slice(7).trim();
+            if (!nuevoNombre) {
+                return sock.sendMessage(remoteJid, { text: 'Escribe el nuevo nombre.\nEjemplo: *!nombre GABRIEL BOT*' }, { quoted: msg });
+            }
+            const cfg = loadBotCfg();
+            cfg.name = nuevoNombre;
+            saveBotCfg(cfg);
+            return sock.sendMessage(remoteJid, { text: `Nombre del bot actualizado a: *${nuevoNombre}*` }, { quoted: msg });
+        }
+
+        // === COMANDO: !newbanner (Solo Owner) ===
+        if (lower === '!newbanner') {
+            if (!isOwner(msg)) {
+                return sock.sendMessage(remoteJid, { text: 'Solo el Owner puede cambiar el banner.' }, { quoted: msg });
+            }
+            const ctx = msg.message.extendedTextMessage?.contextInfo;
+            const quotedImg = ctx?.quotedMessage?.imageMessage;
+            const directImg = msg.message.imageMessage;
+
+            if (!quotedImg && !directImg) {
+                return sock.sendMessage(remoteJid, { text: 'Envía una foto con *!newbanner* o responde a una foto con *!newbanner*.' }, { quoted: msg });
+            }
+            try {
+                const targetMsg = directImg
+                    ? msg
+                    : { key: { remoteJid, id: ctx.stanzaId, participant: ctx.participant }, message: { imageMessage: quotedImg } };
+                const imgBuf = await downloadMediaMessage(
+                    targetMsg,
+                    'buffer',
+                    {},
+                    { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
+                );
+                fs.writeFileSync(BANNER_FILE, imgBuf);
+                return sock.sendMessage(remoteJid, { text: 'Banner actualizado correctamente. Usa *!menu* para verlo.' }, { quoted: msg });
+            } catch (err) {
+                console.error('ERR_NEWBANNER:', err);
+                return sock.sendMessage(remoteJid, { text: 'Error al guardar la imagen del banner.' }, { quoted: msg });
+            }
+        }
+
+        // === COMANDOS DE PERMISOS (SOLO OWNER) ===
+        if (lower.startsWith('!promover') || lower.startsWith('!remover')) {
+            if (!isOwner(msg)) {
+                return sock.sendMessage(remoteJid, { text: 'Solo el Owner puede usar este comando.' }, { quoted: msg });
+            }
+            const ctx = msg.message.extendedTextMessage?.contextInfo;
+            const mentioned = ctx?.mentionedJid?.[0] || ctx?.participant;
+            const argNum = text.split(/\s+/).slice(1).join('').replace(/\D/g, '');
+            let targetNum = argNum || cleanNum(mentioned);
+
+            if (mentioned && mentioned.endsWith('@lid')) {
+                try {
+                    const lm = JSON.parse(fs.readFileSync('./lid_map.json', 'utf8'));
+                    if (lm[mentioned]) targetNum = cleanNum(lm[mentioned]);
+                } catch {}
+            }
+
+            if (!targetNum) {
+                return sock.sendMessage(remoteJid, { text: 'Indica un número (con código de país), menciona o responde a la persona.\nEjemplo: *!promover 584121234567*' }, { quoted: msg });
+            }
+
+            let allowed = loadAllowed();
+            if (lower.startsWith('!promover')) {
+                if (!allowed.includes(targetNum)) {
+                    allowed.push(targetNum);
+                    saveAllowed(allowed);
+                }
+                return sock.sendMessage(remoteJid, { text: `Usuario *${targetNum}* agregado a la lista de autorizados.` }, { quoted: msg });
+            } else {
+                allowed = allowed.filter(n => n !== targetNum);
+                saveAllowed(allowed);
+                return sock.sendMessage(remoteJid, { text: `Usuario *${targetNum}* removido de la lista de autorizados.` }, { quoted: msg });
+            }
+        }
+
+        // === COMANDO: !grupos ===
+        if (lower === '!grupos') {
+            const cfg = loadGroupsCfg();
+            if (cfg.groups.length === 0) {
+                return sock.sendMessage(remoteJid, { text: 'No hay grupos registrados.\nUsa: *!agggrupo https://chat.whatsapp.com/...*' }, { quoted: msg });
+            }
+            const totalBlocks = Math.ceil(cfg.groups.length / 5);
+            let out = `*GRUPOS PROGRAMADOS (${cfg.groups.length})*\n`;
+            out += `Próximo bloque a enviar: *Bloque ${(cfg.currentBlock % totalBlocks) + 1}*\n`;
+            out += `Mensaje activo: ${cfg.message ? 'Sí' : 'No (usa !mensaje)'}\n\n`;
+            for (let b = 0; b < totalBlocks; b++) {
+                out += `*— Bloque ${b + 1} —*\n`;
+                const slice = cfg.groups.slice(b * 5, b * 5 + 5);
+                slice.forEach((g, idx) => {
+                    out += `${b * 5 + idx + 1}. ${g.name}\n`;
+                });
+                out += '\n';
+            }
+            return sock.sendMessage(remoteJid, { text: out.trim() }, { quoted: msg });
+        }
+
+        // === COMANDO: !agggrupo <enlace> ===
+        if (lower.startsWith('!agggrupo')) {
+            const match = text.match(/chat\.whatsapp\.com\/([A-Za-z0-9]+)/i);
+            if (!match) {
+                return sock.sendMessage(remoteJid, { text: 'Enlace inválido. Ejemplo:\n*!agggrupo https://chat.whatsapp.com/ABC123...*' }, { quoted: msg });
+            }
+            const inviteCode = match[1];
+            try {
+                const info = await sock.groupGetInviteInfo(inviteCode);
+                const id = info.id;
+                const name = info.subject || 'Grupo sin nombre';
+                try { await sock.groupAcceptInvite(inviteCode); } catch {}
+
+                const cfg = loadGroupsCfg();
+                if (cfg.groups.some(g => g.id === id)) {
+                    return sock.sendMessage(remoteJid, { text: `El grupo *${name}* ya está en la lista.` }, { quoted: msg });
+                }
+                cfg.groups.push({ id, name, inviteCode });
+                saveGroupsCfg(cfg);
+                const blockNum = Math.ceil(cfg.groups.length / 5);
+                return sock.sendMessage(remoteJid, { text: `Grupo agregado al *Bloque ${blockNum}*:\n• ${name}` }, { quoted: msg });
+            } catch (err) {
+                console.error('ERR_AGGGROUP:', err);
+                return sock.sendMessage(remoteJid, { text: 'No pude leer o unirme a ese grupo. Verifica que el enlace sea válido.' }, { quoted: msg });
+            }
+        }
+
+        // === COMANDO: !delgrupo <enlace> ===
+        if (lower.startsWith('!delgrupo')) {
+            const match = text.match(/chat\.whatsapp\.com\/([A-Za-z0-9]+)/i);
+            if (!match) {
+                return sock.sendMessage(remoteJid, { text: 'Enlace inválido. Ejemplo:\n*!delgrupo https://chat.whatsapp.com/ABC123...*' }, { quoted: msg });
+            }
+            const inviteCode = match[1];
+            const cfg = loadGroupsCfg();
+            let idx = cfg.groups.findIndex(g => g.inviteCode === inviteCode);
+            if (idx === -1) {
+                try {
+                    const info = await sock.groupGetInviteInfo(inviteCode);
+                    idx = cfg.groups.findIndex(g => g.id === info.id);
+                } catch {}
+            }
+            if (idx === -1) {
+                return sock.sendMessage(remoteJid, { text: 'Ese grupo no está en tu lista.' }, { quoted: msg });
+            }
+            const removed = cfg.groups.splice(idx, 1)[0];
+            const totalBlocks = Math.max(1, Math.ceil(cfg.groups.length / 5));
+            if (cfg.currentBlock >= totalBlocks) cfg.currentBlock = 0;
+            saveGroupsCfg(cfg);
+            return sock.sendMessage(remoteJid, { text: `Grupo *${removed.name}* eliminado. Los bloques fueron reordenados automáticamente.` }, { quoted: msg });
+        }
+
+        // === COMANDO: !mensaje <texto> ===
+        if (lower.startsWith('!mensaje')) {
+            const msgText = text.slice(8).trim();
+            if (!msgText) {
+                return sock.sendMessage(remoteJid, { text: 'Escribe el mensaje después del comando.\nEjemplo: *!mensaje Hola a todos*' }, { quoted: msg });
+            }
+            const cfg = loadGroupsCfg();
+            cfg.message = msgText;
+            saveGroupsCfg(cfg);
+            return sock.sendMessage(remoteJid, { text: 'Mensaje programado guardado. Se enviará automáticamente cada hora por bloques de 5 grupos.' }, { quoted: msg });
+        }
+
+        // === COMANDO: !delmensaje ===
+        if (lower === '!delmensaje') {
+            const cfg = loadGroupsCfg();
+            cfg.message = '';
+            saveGroupsCfg(cfg);
+            return sock.sendMessage(remoteJid, { text: 'Mensaje programado eliminado. Los envíos automáticos quedan pausados.' }, { quoted: msg });
+        }
+
+        // === COMANDO: !canales ===
+        if (lower === '!canales') {
+            if (channels.length === 0) {
+                return sock.sendMessage(remoteJid, { text: 'No hay canales guardados.\nUsa: *!aggcanal https://whatsapp.com/channel/...*' }, { quoted: msg });
+            }
+            const list = channels.map((c, i) => `${i + 1}. *${c.name}*\n   ID: \`${c.id}\``).join('\n\n');
+            return sock.sendMessage(remoteJid, { text: `*Canales registrados (${channels.length}):*\n\n${list}` }, { quoted: msg });
+        }
+
+        // === COMANDO: !aggcanal <enlace> ===
+        if (lower.startsWith('!aggcanal')) {
+            const match = text.match(/whatsapp\.com\/channel\/([A-Za-z0-9]+)/i);
+            if (!match) {
+                return sock.sendMessage(remoteJid, { text: 'Enlace invalido. Ejemplo:\n*!aggcanal https://whatsapp.com/channel/0029Va...*' }, { quoted: msg });
+            }
+
+            const inviteCode = match[1];
+            try {
+                const meta = await sock.newsletterMetadata('invite', inviteCode);
+                const id = meta.id;
+                const name = meta.name || meta.thread_metadata?.name?.text || 'Canal sin nombre';
+
+                if (channels.some(c => c.id === id)) {
+                    return sock.sendMessage(remoteJid, { text: `El canal *${name}* ya esta en la lista.` }, { quoted: msg });
+                }
+
+                channels.push({ id, name, inviteCode });
+                saveChannels();
+                return sock.sendMessage(remoteJid, { text: `Canal agregado correctamente:\n• *Nombre:* ${name}\n• *ID:* ${id}` }, { quoted: msg });
+            } catch (err) {
+                console.error('Error al obtener canal:', err);
+                return sock.sendMessage(remoteJid, { text: 'No pude leer ese canal. Verifica que el enlace sea correcto y publico.' }, { quoted: msg });
+            }
+        }
+
+        // === COMANDO: !del canal <enlace> (o !delcanal <enlace>) ===
+        if (lower.startsWith('!del canal') || lower.startsWith('!delcanal')) {
+            const match = text.match(/whatsapp\.com\/channel\/([A-Za-z0-9]+)/i);
+            if (!match) {
+                return sock.sendMessage(remoteJid, { text: 'Enlace invalido. Ejemplo:\n*!del canal https://whatsapp.com/channel/0029Va...*' }, { quoted: msg });
+            }
+
+            const inviteCode = match[1];
+            let index = channels.findIndex(c => c.inviteCode === inviteCode);
+
+            if (index === -1) {
+                try {
+                    const meta = await sock.newsletterMetadata('invite', inviteCode);
+                    index = channels.findIndex(c => c.id === meta.id);
+                } catch {}
+            }
+
+            if (index === -1) {
+                return sock.sendMessage(remoteJid, { text: 'Ese canal no esta en tu lista.' }, { quoted: msg });
+            }
+
+            const removed = channels.splice(index, 1)[0];
+            saveChannels();
+            return sock.sendMessage(remoteJid, { text: `Canal eliminado de la lista:\n• *Nombre:* ${removed.name}\n• *ID:* ${removed.id}` }, { quoted: msg });
+        }
+
+        // === COMANDO: !stsubir (stickers normales y con sonido) ===
+        if (lower === "!stsubir") {
+            if (channels.length === 0) {
+                return sock.sendMessage(remoteJid, { text: "No tienes canales en la lista. Agrega uno primero con *!aggcanal*" }, { quoted: msg });
+            }
+
+            const ctx = msg.message.extendedTextMessage?.contextInfo;
+            const quoted = ctx?.quotedMessage;
+            const cachedAudioSt = recentAudioStickers.get(ctx?.stanzaId);
+            const audioSticker = cachedAudioSt?.message?.stickerMessage || cachedAudioSt?.stickerMessage || quoted?.audioStickerMessage?.message?.stickerMessage || quoted?.audioStickerMessage?.stickerMessage;
+                        const stickerMsg = audioSticker || quoted?.stickerMessage;
+
+            if (!stickerMsg) {
+                return sock.sendMessage(remoteJid, { text: "Debes responder directamente a un *sticker* (normal o con sonido) con *!stsubir*." }, { quoted: msg });
+            }
+
+            await sock.sendMessage(remoteJid, { text: `Subiendo sticker${audioSticker ? " con sonido" : ""} a ${channels.length} canal(es)...` }, { quoted: msg });
+
+            try {
+                const { prepareWAMessageMedia, proto } = require("@itsliaaa/baileys");
+                const baseKey = { remoteJid, id: ctx.stanzaId, participant: ctx.participant };
+
+                const stBuf = await downloadMediaMessage(
+                    { key: baseKey, message: { stickerMessage: stickerMsg } },
+                    "buffer",
+                    {},
+                    { logger: pino({ level: "silent" }), reuploadRequest: sock.updateMediaMessage }
+                );
+
+                let auBuf = null;
+                if (audioSticker?.audioMessage) {
+                    auBuf = await downloadMediaMessage(
+                        { key: baseKey, message: { audioMessage: audioSticker.audioMessage } },
+                        "buffer",
+                        {},
+                        { logger: pino({ level: "silent" }), reuploadRequest: sock.updateMediaMessage }
+                    );
+                }
+
+                let ok = 0;
+                let failed = [];
+
+                for (const ch of channels) {
+                    try {
+                        if (auBuf) {
+                            const stMedia = await prepareWAMessageMedia(
+                                { sticker: stBuf, mimetype: stickerMsg.mimetype || "image/webp", isAnimated: !!stickerMsg.isAnimated, width: stickerMsg.width, height: stickerMsg.height },
+                                { upload: sock.waUploadToServer, jid: ch.id }
+                            );
+                            const auMedia = await prepareWAMessageMedia(
+                                { audio: auBuf, mimetype: audioSticker.audioMessage.mimetype || "audio/ogg; codecs=opus", seconds: audioSticker.audioMessage.seconds || 5 },
+                                { upload: sock.waUploadToServer, jid: ch.id }
+                            );
+                            stMedia.stickerMessage.audioMessage = auMedia.audioMessage;
+                            const waMsg = proto.Message.fromObject({
+                                audioStickerMessage: { message: { stickerMessage: stMedia.stickerMessage } }
+                            });
+                            await sock.relayMessage(ch.id, waMsg, {});
+                        } else {
+                            await sock.sendMessage(ch.id, {
+                                sticker: stBuf,
+                                mimetype: stickerMsg.mimetype || "image/webp",
+                                isAnimated: !!stickerMsg.isAnimated,
+                                width: stickerMsg.width,
+                                height: stickerMsg.height
+                            });
+                        }
+                        ok++;
+                    } catch (err) {
+                        console.error("ERR_STSUBIR:", ch.id, err);
+                        failed.push(ch.name || ch.id);
+                    }
+                }
+
+                let resumen = `Listo: subido a ${ok}/${channels.length} canal(es).`;
+                if (failed.length) resumen += `\nFallaron: ${failed.join(", ")}`;
+                return sock.sendMessage(remoteJid, { text: resumen }, { quoted: msg });
+            } catch (err) {
+                console.error("ERR_STSUBIR_DL:", err);
+                return sock.sendMessage(remoteJid, { text: "Error al descargar el sticker. Intenta reenviarlo y volver a usar *!stsubir*." }, { quoted: msg });
+            }
+        }
+
+        // === COMANDO: !subiraudio (notas de voz y audios) ===
+        if (lower === '!subiraudio') {
+            if (channels.length === 0) {
+                return sock.sendMessage(remoteJid, { text: 'No tienes canales en la lista. Agrega uno primero con *!aggcanal*' }, { quoted: msg });
+            }
+
+            const ctx = msg.message.extendedTextMessage?.contextInfo;
+            const quoted = ctx?.quotedMessage;
+            const audioMsg = quoted?.audioMessage;
+
+            if (!audioMsg) {
+                return sock.sendMessage(remoteJid, { text: 'Debes responder directamente a un *audio* o *nota de voz* con *!subiraudio*.' }, { quoted: msg });
+            }
+
+            await sock.sendMessage(remoteJid, { text: `Subiendo audio a ${channels.length} canal(es)...` }, { quoted: msg });
+
+            try {
+                const quotedMsgObj = {
+                    key: { remoteJid, id: ctx.stanzaId, participant: ctx.participant },
+                    message: quoted
+                };
+
+                const buffer = await downloadMediaMessage(
+                    quotedMsgObj,
+                    'buffer',
+                    {},
+                    { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
+                );
+
+                let ok = 0;
+                let failed = [];
+
+                for (const ch of channels) {
+                    try {
+                        await sock.sendMessage(ch.id, {
+                            audio: buffer,
+                            mimetype: audioMsg.mimetype || 'audio/ogg; codecs=opus',
+                            ptt: audioMsg.ptt !== undefined ? audioMsg.ptt : true
+                        });
+                        ok++;
+                    } catch (e) {
+                        console.error(`Error subiendo audio a ${ch.name}:`, e.message);
+                        failed.push(ch.name);
+                    }
+                }
+
+                let res = `Listo. Audio enviado a *${ok}/${channels.length}* canales.`;
+                if (failed.length > 0) {
+                    res += `\n\n*Fallaron:* ${failed.join(', ')}\n_(Verifica que la cuenta del bot sea administradora)_`;
+                }
+                return sock.sendMessage(remoteJid, { text: res }, { quoted: msg });
+            } catch (err) {
+                console.error('Error descargando audio:', err);
+                return sock.sendMessage(remoteJid, { text: 'Error al descargar el audio. Intenta reenviarlo y volver a usar *!subiraudio*.' }, { quoted: msg });
+            }
+        }
+
+        // === COMANDO: !id ===
+        if (lower.startsWith('!id')) {
+            const ctx = msg.message.extendedTextMessage?.contextInfo;
+            const rawTarget = ctx?.mentionedJid?.[0] || ctx?.participant;
+
+            if (!rawTarget) {
+                return sock.sendMessage(remoteJid, { text: 'Menciona a un usuario o responde a su mensaje. Ej: !id @usuario' }, { quoted: msg });
+            }
+
+            const target = cleanId(rawTarget);
+            let resolvedJid = target.endsWith('@s.whatsapp.net') ? target : lidMap[target];
+            let resolvedLid = target.endsWith('@lid') ? target : Object.keys(lidMap).find(k => lidMap[k] === target);
+
+            if (!resolvedJid && resolvedLid && sock.signalRepository?.lidMapping?.getPNForLID) {
+                try {
+                    const pn = await sock.signalRepository.lidMapping.getPNForLID(resolvedLid);
+                    if (pn) {
+                        resolvedJid = cleanId(pn.includes('@') ? pn : `${pn}@s.whatsapp.net`);
+                        saveMap(resolvedLid, resolvedJid);
+                    }
+                } catch {}
+            }
+
+            if (remoteJid.endsWith('@g.us') && (!resolvedJid || !resolvedLid)) {
+                try {
+                    const meta = await sock.groupMetadata(remoteJid);
+                    for (const p of meta.participants) {
+                        const candidates = [p.id, p.lid, p.jid, p.phoneNumber].filter(Boolean).map(cleanId);
+                        const pLid = candidates.find(c => c.endsWith('@lid'));
+                        const pJid = candidates.find(c => c.endsWith('@s.whatsapp.net'));
+                        if (pLid && pJid) saveMap(pLid, pJid);
+
+                        if (candidates.includes(target)) {
+                            if (pJid) resolvedJid = pJid;
+                            if (pLid) resolvedLid = pLid;
+                        }
+                    }
+                } catch (e) {
+                    console.error('Error en groupMetadata:', e.message);
+                }
+            }
+
+            const phone = resolvedJid ? '+' + resolvedJid.split('@')[0] : 'Oculto por WhatsApp (sin mapeo disponible)';
+            const reply = `*Datos del usuario:*\n• *Numero:* ${phone}\n• *JID:* ${resolvedJid || 'No disponible'}\n• *LID:* ${resolvedLid || 'No disponible'}`;
+            await sock.sendMessage(remoteJid, { text: reply }, { quoted: msg });
+        }
+    });
+}
+
+startBot();

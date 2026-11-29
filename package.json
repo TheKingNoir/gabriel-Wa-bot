@@ -1,0 +1,18 @@
+{
+  "name": "wa-bot",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "@itsliaaa/baileys": "^0.5.6",
+    "better-sqlite3": "^12.11.1",
+    "pino": "^10.4.0",
+    "ws": "^8.23.1"
+  }
+}
