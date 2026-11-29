@@ -193,7 +193,8 @@ async function startBot() {
         if (!msg?.message) return;
 
         const remoteJid = msg.key.remoteJid;
-        const text = (msg.message.conversation || msg.message.extendedTextMessage?.text || msg.message.imageMessage?.caption || '').trim();
+        const mContent = msg.message?.ephemeralMessage?.message || msg.message?.viewOnceMessage?.message || msg.message;
+    const text = (mContent?.conversation || mContent?.extendedTextMessage?.text || mContent?.imageMessage?.caption || '').trim();
         const lower = text.toLowerCase();
 
         
@@ -204,49 +205,46 @@ async function startBot() {
 
 👑*CANALES:*
 
-• *!canales* 
-> Ver lista de canales registrados.
+• *!canales*
+> Ver canales registrados.
 • *!aggcanal <enlace>*
-> Agregar un canal a la lista.
-• *!delcanal <enlace>* 
-> Quitar un canal de la lista.
-• *!stsubir* 
-> Sube el sticker normal o con sonido a tus canales.
-• *!subiraudio* 
-> Sube el audio a tus canales.
-• *!id* 
-> Saca el número, el JID y el LID de un usuario.
+> Agregar un canal.
+• *!delcanal <enlace>*
+> Quitar un canal.
+• *!stsubir*
+> Subir sticker (normal o con sonido) a canales.
+• *!subiraudio*
+> Subir audio a canales.
+• *!id*
+> Ver número, JID y LID de un usuario.
 
 *👥 GRUPOS PROMOCIÓN:*
 
-• *!grupos* 
-> Ver los bloques de grupos y el mensaje activo.
+• *!grupos*
+> Ver bloques de grupos y mensaje activo.
 • *!agggrupo <enlace>*
-> Unirse y añadir un grupo al bloque disponible.
-• *!delgrupo <enlace>* 
-> Eliminar un grupo y reordenar los bloques.
-• *!mensaje <texto>* 
-> Guardar el mensaje que se enviará cada hora.
-• *!delmensaje* 
-> Borrar el mensaje programado y pausar envíos.
+> Unirse y añadir grupo al bloque.
+• *!delgrupo <enlace>*
+> Eliminar grupo y reordenar bloques.
+• *!mensaje <texto>*
+> Guardar mensaje para envío cada hora.
+• *!delmensaje*
+> Borrar mensaje y pausar envíos.
 
 *🪪 PERMISOS Y DISEÑO (OWNER):*
 
-• *!promover <número o @mención>* 
-> Autorizar a alguien para usar el bot.
-• *!remover <número o @mención>* 
-> Quitar permiso a un usuario.
-• *!newbanner* 
-> Cambiar la imagen del menú (respondiendo o enviando una foto).
-• *!nombre <texto>* 
-> Cambiar el nombre del bot en el menú.
+• *!promover <núm/@mención>*
+> Autorizar usuario.
+• *!remover <núm/@mención>*
+> Quitar permiso.
+• *!newbanner*
+> Cambiar imagen del menú.
+• *!nombre <texto>*
+> Cambiar nombre del bot.
 
 © ${botName.toUpperCase()} 2027`;
-
-            if (fs.existsSync(BANNER_FILE)) {
-                return sock.sendMessage(remoteJid, { image: fs.readFileSync(BANNER_FILE), caption: menuText }, { quoted: msg });
-            }
-            return sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
+            await sock.sendMessage(remoteJid, { text: menuText });
+            return;
         }
 
         // === FILTRO DE PERMISOS PARA TODOS LOS DEMÁS COMANDOS ===
