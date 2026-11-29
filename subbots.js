@@ -214,7 +214,7 @@ function deleteSubbot(p) {
   const { clean, dir } = getSubbotPaths(p);
   if (!clean) return false;
   if (reconnectTimers.has(clean)) { clearTimeout(reconnectTimers.get(clean)); reconnectTimers.delete(clean); }
-  const s = activeSubbots.get(clean); if (s?.ws?.close) { try { s.ws.close(); } catch {} }
+  const s = activeSubbots.get(clean); if (s) { try { s.ev.removeAllListeners(); } catch {} try { s.ws.close(); } catch {} }
   activeSubbots.delete(clean); subbotMeta.delete(clean); subbotNotifyTargets.delete(clean);
   if (fs.existsSync(dir)) { fs.rmSync(dir, { recursive: true, force: true }); return true; }
   return false;
