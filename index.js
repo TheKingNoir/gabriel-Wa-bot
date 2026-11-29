@@ -1,3 +1,4 @@
+const { startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots } = require('./subbots');
 
 const BOT_CFG_FILE = './bot_config.json';
 const BANNER_FILE = './banner.jpg';
@@ -61,11 +62,11 @@ function isAuthorized(msg) {
 
 if (!global.__groupSchedulerStarted) {
     global.__groupSchedulerStarted = true;
-    setInterval(async () => {
+    setInterval(global.__runPromoNow = async () => {
         const s = global.__activeSock;
         if (!s) return;
         const cfg = loadGroupsCfg();
-        if (!cfg.message || !cfg.groups.length) return;
+        if (!cfg.promoActive || !cfg.message || !cfg.groups.length) return;
 
         const totalBlocks = Math.ceil(cfg.groups.length / 5);
         if (cfg.currentBlock >= totalBlocks) cfg.currentBlock = 0;
@@ -74,18 +75,33 @@ if (!global.__groupSchedulerStarted) {
         const blockGroups = cfg.groups.slice(start, start + 5);
         console.log(`[SCHEDULER] Enviando mensaje al Bloque ${cfg.currentBlock + 1}/${totalBlocks} (${blockGroups.length} grupos)`);
 
-        for (const g of blockGroups) {
+        let sentCount = 0;
+            const blockNum = cfg.currentBlock + 1;
+            for (const g of blockGroups) {
             try {
                 await s.sendMessage(g.id, { text: cfg.message });
+                    sentCount++;
                 await new Promise(r => setTimeout(r, 2000));
             } catch (e) {
                 console.error('[SCHEDULER] Error enviando a', g.name, e.message);
             }
         }
 
-        cfg.currentBlock = (cfg.currentBlock + 1) % totalBlocks;
+        
+         console.log('[MONITOR] Destino:', cfg.monitorGroup || 'NINGUNO');
+            if (cfg.monitorGroup) {
+             try {
+                 const icon = sentCount === blockGroups.length ? '✅' : '⚠️';
+                 await s.sendMessage(cfg.monitorGroup, {
+                     text: `PROMOCIÓN DE BLOQUE ${blockNum}:\n\nGrupos: ${sentCount}/${blockGroups.length} ${icon}`
+                 });
+             } catch (eMon) {
+                 console.error('[ERR_MONITOR]', eMon?.message || eMon);
+             }
+         }
+         cfg.currentBlock = (cfg.currentBlock + 1) % totalBlocks;
         saveGroupsCfg(cfg);
-    }, 60 * 60 * 1000); // Cada 1 hora
+    }, 20 * 60 * 1000); // Cada 1 hora
 }
 
 const recentAudioStickers = new Map();
@@ -152,6 +168,7 @@ async function startBot() {
             const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
             if (shouldReconnect) startBot();
         } else if (connection === 'open') {
+            initSubbots(sock);
             console.log('\n[OK] Bot conectado con soporte de LIDs, Stickers con sonido y Audios en Canales.\n');
         }
     });
@@ -227,9 +244,13 @@ async function startBot() {
 • *!delgrupo <enlace>*
 > Eliminar grupo y reordenar bloques.
 • *!mensaje <texto>*
-> Guardar mensaje para envío cada hora.
+> Guardar mensaje para envío cada 20 minutos.
 • *!delmensaje*
 > Borrar mensaje y pausar envíos.
+• *!promocionar*
+> Iniciar ciclo de promoción cada 20 minutos.
+• *!stoppromo*
+> Detener ciclo de promoción.
 
 *🪪 PERMISOS Y DISEÑO (OWNER):*
 
@@ -251,6 +272,114 @@ async function startBot() {
 
         // === FILTRO DE PERMISOS PARA TODOS LOS DEMÁS COMANDOS ===
         if (lower.startsWith('!') && !isAuthorized(msg)) {
+            return;
+        }
+
+        // === COMANDO: !bots ===
+        if (lower === '!bots') {
+            const subs = getSubbotsStatus();
+            const onlineSubs = subs.filter((b) => b.connected);
+            let txt = `🤖 *ESTADO DE BOTS*\n\n• *Bot Principal:* 🟢 En línea\n• *Sub-bots conectados:* ${onlineSubs.length}/${subs.length}`;
+            if (subs.length > 0) {
+                txt += '\n\n' + subs.map((b) => `${b.connected ? '🟢' : '🔴'} *+${b.phone}*`).join('\n');
+            }
+            await sock.sendMessage(remoteJid, { text: txt });
+            return;
+        }
+
+        // === COMANDO: !restartbots ===
+        if (lower === '!restartbots') {
+            if (!isOwner(msg)) {
+                await sock.sendMessage(remoteJid, { text: '⛔ Solo el Owner puede usar *!restartbots*.' });
+                return;
+            }
+            await sock.sendMessage(remoteJid, { text: '🔄 Reiniciando todos los sub-bots...' });
+            const restarted = await restartAllSubbots(sock);
+            await sock.sendMessage(remoteJid, { text: `✅ Sub-bots reiniciados (${restarted.length}).` });
+            return;
+        }
+
+        // === COMANDO: !restart ===
+        if (lower === '!restart') {
+            if (!isOwner(msg)) {
+                await sock.sendMessage(remoteJid, { text: '⛔ Solo el Owner puede usar *!restart*.' });
+                return;
+            }
+            await sock.sendMessage(remoteJid, { text: '♻️ Reiniciando bot principal...' });
+            exec('pm2 restart wa-bot', () => process.exit(0));
+            return;
+        }
+
+        // === COMANDO: !serbot <número> (SOLO OWNER) ===
+        if (lower.startsWith('!serbot')) {
+            if (!isOwner(msg)) {
+                await sock.sendMessage(remoteJid, { text: '⛔ Solo el Owner puede usar *!serbot*.' });
+                return;
+            }
+            const rawNum = text.slice(7).replace(/[^0-9]/g, '');
+            if (rawNum.length < 8) {
+                await sock.sendMessage(remoteJid, { text: '⚠️ Escribe un número válido con código de país. Ejemplo:\n*!serbot 584121234567*' });
+                return;
+            }
+            await sock.sendMessage(remoteJid, { text: `⏳ Generando código de vinculación para *+${rawNum}*...` });
+            await startSubbot(rawNum, remoteJid, sock);
+            return;
+        }
+
+        // === COMANDO: !monitor <enlace> ===
+        if (lower.startsWith('!monitor')) {
+            const match = text.match(/chat\.whatsapp\.com\/([0-9A-Za-z]{20,24})/);
+            if (!match) {
+                if (remoteJid.endsWith('@g.us')) {
+                    const cfg = loadGroupsCfg();
+                    cfg.monitorGroup = remoteJid;
+                    saveGroupsCfg(cfg);
+                    await sock.sendMessage(remoteJid, { text: '✅ *Este grupo* quedó configurado como monitor de reportes.' });
+                    return;
+                }
+                await sock.sendMessage(remoteJid, { text: '⚠️ Escribe *!monitor* dentro del grupo de reportes o envía *!monitor <enlace>*.' });
+                return;
+            }
+            const inviteCode = match[1];
+            try {
+                let monJid = null;
+                try {
+                    monJid = await sock.groupAcceptInvite(inviteCode);
+                } catch (eJoin) {
+                    const info = await sock.groupGetInviteInfo(inviteCode);
+                    monJid = info?.id;
+                }
+                if (!monJid) throw new Error('No se pudo obtener el ID del grupo.');
+                const cfg = loadGroupsCfg();
+                cfg.monitorGroup = monJid;
+                saveGroupsCfg(cfg);
+                await sock.sendMessage(remoteJid, { text: '✅ Grupo monitor configurado. Cada vez que se promocione un bloque se enviará el reporte ahí.' });
+            } catch (err) {
+                await sock.sendMessage(remoteJid, { text: '❌ No pude unirme ni leer ese grupo: ' + (err?.message || err) });
+            }
+            return;
+        }
+
+        // === COMANDO: !promocionar ===
+        if (lower === '!promocionar' || lower === '!promociónar') {
+            const cfg = loadGroupsCfg();
+            if (!cfg.message || !cfg.groups.length) {
+                await sock.sendMessage(remoteJid, { text: '⚠️ Primero guarda un mensaje con *!mensaje* y agrega al menos un grupo con *!agggrupo*.' });
+                return;
+            }
+            cfg.promoActive = true;
+            saveGroupsCfg(cfg);
+            await sock.sendMessage(remoteJid, { text: '✅ Ciclo de promoción *ACTIVADO*. Se enviará a los bloques de grupos cada 20 minutos.' });
+            if (global.__runPromoNow) global.__runPromoNow();
+            return;
+        }
+
+        // === COMANDO: !stoppromo ===
+        if (lower === '!stoppromo') {
+            const cfg = loadGroupsCfg();
+            cfg.promoActive = false;
+            saveGroupsCfg(cfg);
+            await sock.sendMessage(remoteJid, { text: '🛑 Ciclo de promoción *DETENIDO*. Usa *!promocionar* para reanudarlo.' });
             return;
         }
 
@@ -446,7 +575,7 @@ async function startBot() {
             const cfg = loadGroupsCfg();
             cfg.message = msgText;
             saveGroupsCfg(cfg);
-            return sock.sendMessage(remoteJid, { text: 'Mensaje programado guardado. Se enviará automáticamente cada hora por bloques de 5 grupos.' }, { quoted: msg });
+            return sock.sendMessage(remoteJid, { text: 'Mensaje programado guardado. Se enviará automáticamente cada 20 minutos por bloques de 5 grupos.' }, { quoted: msg });
         }
 
         // === COMANDO: !delmensaje ===
