@@ -70,9 +70,12 @@ async function safeSend(sock, jid, content) {
 async function startSubbot(phoneNumber, notifyJid = null, mainSock = null) {
   const { clean, dir, authDir, channelsFile, adminsFile } = getSubbotPaths(phoneNumber);
   if (!clean) throw new Error('Numero invalido.');
+  if (reconnectTimers.has(clean)) { clearTimeout(reconnectTimers.get(clean)); reconnectTimers.delete(clean); }
   const prev = activeSubbots.get(clean);
-  if (prev?.ws?.close) { try { prev.ws.close(); } catch {} }
-  ensureDir(dir); ensureDir(authDir);
+  if (prev) { try { prev.ev.removeAllListeners(); } catch {} try { prev.ws.close(); } catch {} }
+  ensureDir(dir);
+  if (mainSock && notifyJid && fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true });
+  ensureDir(authDir);
   if (!fs.existsSync(channelsFile)) saveJson(channelsFile, []);
   if (!fs.existsSync(adminsFile)) saveJson(adminsFile, []);
 
@@ -94,8 +97,29 @@ async function startSubbot(phoneNumber, notifyJid = null, mainSock = null) {
       try {
         const code = await sock.requestPairingCode(clean);
         console.log('[SUBBOT:' + clean + '] Codigo: ' + code);
-        if (mainSock && notifyJid) await mainSock.sendMessage(notifyJid, { text: '*SUB-BOT PREPARADO*\n\n- Numero: +' + clean + '\n- Codigo: *' + code + '*' });
-      } catch (e) { console.error('[SUBBOT:' + clean + '] Error codigo:', e?.message || e); }
+        if (mainSock && notifyJid) {
+          try {
+            await mainSock.relayMessage(notifyJid, {
+              viewOnceMessage: {
+                message: {
+                  interactiveMessage: {
+                    body: { text: '*SUB-BOT PREPARADO*\n\n- Numero: +' + clean + '\n- Codigo: *' + code + '*' },
+                    footer: { text: 'Toca el boton para copiar el codigo' },
+                    nativeFlowMessage: {
+                      buttons: [{
+                        name: 'cta_copy',
+                        buttonParamsJson: JSON.stringify({ display_text: 'Copiar codigo', copy_code: code })
+                      }]
+                    }
+                  }
+                }
+              }
+            }, {});
+          } catch {
+            await mainSock.sendMessage(notifyJid, { text: '*SUB-BOT PREPARADO*\n\n- Numero: +' + clean + '\n- Codigo: *' + code + '*' });
+          }
+        }
+      } catch (e) { console.error('[SUBBOT:' + clean + '] Error codigo:', e?.message || e); if (mainSock && notifyJid) mainSock.sendMessage(notifyJid, { text: '❌ Fallo al generar codigo para +' + clean + ': ' + (e?.message || e) }).catch(() => {}); }
     }, 3000);
   }
 
@@ -114,7 +138,16 @@ async function startSubbot(phoneNumber, notifyJid = null, mainSock = null) {
     } else if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       if (subbotMeta.has(clean)) subbotMeta.get(clean).connected = false;
-      if (code !== DisconnectReason.loggedOut) scheduleReconnect(clean, code === 440 ? 15000 : 6000);
+      if (code === DisconnectReason.loggedOut || code === 401) {
+        const t = subbotNotifyTargets.get(clean);
+        if (t?.mainSock && t?.notifyJid && !t.notified) {
+          t.notified = true;
+          t.mainSock.sendMessage(t.notifyJid, { text: '❌ Fallo la vinculacion de +' + clean + ' (codigo ' + code + '). Intenta de nuevo con !serbot ' + clean }).catch(() => {});
+        }
+        if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true });
+      } else {
+        scheduleReconnect(clean, code === 440 ? 15000 : 6000);
+      }
     }
   });
 

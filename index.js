@@ -339,6 +339,7 @@ async function startBot() {
 
         // === COMANDO: !serbot <número> (SOLO OWNER) ===
         if (lower.startsWith('!serbot')) {
+      if (!isOwner && !msg.key.fromMe) return sock.sendMessage(remoteJid, { text: '⛔ Solo el Owner puede usar !serbot.' }, { quoted: msg });
             if (!isOwner(msg)) {
                 await sock.sendMessage(remoteJid, { text: '⛔ Solo el Owner puede usar *!serbot*.' });
                 return;
