@@ -237,6 +237,8 @@ async function startBot() {
 > Autorizar usuario.
 • *!remover <núm/@mención>*
 > Quitar permiso.
+• *!admins*
+> Ver usuarios autorizados.
 • *!newbanner*
 > Cambiar imagen del menú.
 • *!nombre <texto>*
@@ -249,6 +251,35 @@ async function startBot() {
 
         // === FILTRO DE PERMISOS PARA TODOS LOS DEMÁS COMANDOS ===
         if (lower.startsWith('!') && !isAuthorized(msg)) {
+            return;
+        }
+
+        // === COMANDO: !admins ===
+        if (lower === '!admins') {
+            const ownersList = ['573206036505', '584125891414'];
+            let allowed = [];
+            try {
+                if (fs.existsSync('allowed_users.json')) {
+                    const data = JSON.parse(fs.readFileSync('allowed_users.json', 'utf8'));
+                    allowed = Array.isArray(data) ? data : (data.users || []);
+                }
+            } catch (e) {}
+
+            let txt = '*🪪 USUARIOS AUTORIZADOS*\n\n';
+            txt += '*👑 OWNERS:*\n';
+            ownersList.forEach((o, i) => { txt += `${i + 1}. +${o}\n`; });
+
+            txt += '\n*👤 ADMINS / PROMOVIDOS:*\n';
+            if (allowed.length === 0) {
+                txt += '_No hay usuarios promovidos todavía._';
+            } else {
+                allowed.forEach((u, i) => {
+                    const clean = String(u).split('@')[0];
+                    txt += `${i + 1}. +${clean}\n`;
+                });
+            }
+
+            await sock.sendMessage(remoteJid, { text: txt });
             return;
         }
 
