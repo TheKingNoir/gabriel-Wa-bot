@@ -1,4 +1,4 @@
-const { startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots } = require('./subbots');
+const { startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots, deleteSubbot } = require('./subbots');
 
 const BOT_CFG_FILE = './bot_config.json';
 const BANNER_FILE = './banner.jpg';
@@ -168,7 +168,8 @@ async function startBot() {
             const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
             if (shouldReconnect) startBot();
         } else if (connection === 'open') {
-            initSubbots(sock);
+        if (fs.existsSync('.restart_jid')) { const rj = fs.readFileSync('.restart_jid', 'utf8').trim(); fs.unlinkSync('.restart_jid'); if (rj) sock.sendMessage(rj, { text: 'Bot principal reiniciado ✅' }).catch(() => {}); }
+        initSubbots(sock).catch(() => {});
             console.log('\n[OK] Bot conectado con soporte de LIDs, Stickers con sonido y Audios en Canales.\n');
         }
     });
@@ -216,7 +217,33 @@ async function startBot() {
 
         
         // === COMANDO: !menu (público para cualquiera) ===
-        if (lower === '!menu') {
+        if (lower.trim() === '!bots') {
+      const l = getSubbotsStatus();
+      const t = l.length ? '*SUB-BOTS ACTIVOS*\n\n' + l.map((b, i) => (i + 1) + '. +' + b.phone + ' - ' + (b.connected ? 'En linea' : 'Desconectado')).join('\n') : 'No hay sub-bots activos.';
+      return sock.sendMessage(remoteJid, { text: t }, { quoted: msg });
+    }
+    if (lower.trim() === '!restart') {
+      await sock.sendMessage(remoteJid, { text: 'Reiniciando bot principal...' }, { quoted: msg });
+      fs.writeFileSync('.restart_jid', remoteJid);
+      setTimeout(() => process.exit(0), 1000);
+      return;
+    }
+    if (lower.trim() === '!restartbots') {
+      const r = await restartAllSubbots(sock);
+      return sock.sendMessage(remoteJid, { text: 'Sub-bots reiniciados ' + r.length + '/' + r.length + ' ✅' }, { quoted: msg });
+    }
+    if (lower.trim().startsWith('!delbot')) {
+      const num = text.replace(/!delbot/i, '').replace(/[^0-9]/g, '');
+      if (!num) return sock.sendMessage(remoteJid, { text: 'Uso: !delbot <numero>' }, { quoted: msg });
+      return sock.sendMessage(remoteJid, { text: deleteSubbot(num) ? 'Sub-bot +' + num + ' eliminado.' : 'No existe sesion +' + num }, { quoted: msg });
+    }
+    if (lower.trim().startsWith('!delsesion')) {
+      const num = text.replace(/!delsesion/i, '').replace(/[^0-9]/g, '');
+      if (!num) return sock.sendMessage(remoteJid, { text: 'Uso: !delsesion <numero>' }, { quoted: msg });
+      const ok = deleteSubbot(num);
+      return sock.sendMessage(remoteJid, { text: ok ? 'Todos los registros y la sesion de +' + num + ' fueron eliminados ✅' : 'No se encontraron registros para +' + num }, { quoted: msg });
+    }
+    if (lower === '!menu') {
             const botName = loadBotCfg().name || 'GABRIEL BOT';
             const menuText = `*MENÚ DE ${botName.toUpperCase()}*
 
@@ -276,7 +303,7 @@ async function startBot() {
         }
 
         // === COMANDO: !bots ===
-        if (lower === '!bots') {
+        if (false) {
             const subs = getSubbotsStatus();
             const onlineSubs = subs.filter((b) => b.connected);
             let txt = `🤖 *ESTADO DE BOTS*\n\n• *Bot Principal:* 🟢 En línea\n• *Sub-bots conectados:* ${onlineSubs.length}/${subs.length}`;
@@ -288,7 +315,7 @@ async function startBot() {
         }
 
         // === COMANDO: !restartbots ===
-        if (lower === '!restartbots') {
+        if (false) {
             if (!isOwner(msg)) {
                 await sock.sendMessage(remoteJid, { text: '⛔ Solo el Owner puede usar *!restartbots*.' });
                 return;

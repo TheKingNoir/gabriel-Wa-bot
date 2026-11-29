@@ -2,373 +2,222 @@ const fs = require('fs');
 const path = require('path');
 const pino = require('pino');
 const {
-    default: makeWASocket,
-    useMultiFileAuthState,
-    DisconnectReason,
-    fetchLatestBaileysVersion
+  default: makeWASocket, useMultiFileAuthState, DisconnectReason,
+  fetchLatestBaileysVersion, downloadMediaMessage
 } = require('@itsliaaa/baileys');
 
 const SUBBOTS_DIR = path.join(__dirname, 'subbots');
 const activeSubbots = new Map();
 const subbotMeta = new Map();
 const subbotNotifyTargets = new Map();
-const startedSchedulers = new Set();
+const reconnectTimers = new Map();
+const audioStCache = new Map();
+const sentByBot = new Set();
 
-function ensureDir(dir) {
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+const MENU_TEXT = [
+  '*MENU SUB-BOT (CANALES)*', '',
+  '- *!menu* : Ver este menu',
+  '- *!canales* : Ver canales registrados',
+  '- *!aggcanal <id@newsletter o enlace> [nombre]* : Agregar canal',
+  '- *!delcanal <id|numero|nombre>* : Eliminar canal',
+  '- *!stsubir* : Subir sticker (con o sin sonido) a canales',
+  '- *!subiraudio* : Subir audio a canales'
+].join('\n');
+
+const ensureDir = (d) => { if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true }); };
+const loadJson = (f) => { try { const d = JSON.parse(fs.readFileSync(f, 'utf8')); return Array.isArray(d) ? d : []; } catch { return []; } };
+const saveJson = (f, d) => fs.writeFileSync(f, JSON.stringify(d, null, 2));
+
+function getSubbotPaths(p) {
+  const clean = String(p).replace(/[^0-9]/g, '');
+  const dir = path.join(SUBBOTS_DIR, clean);
+  return { clean, dir, authDir: path.join(dir, 'auth_info'), channelsFile: path.join(dir, 'channels.json'), adminsFile: path.join(dir, 'admins.json') };
 }
 
-function getSubbotPaths(phoneNumber) {
-    const clean = String(phoneNumber).replace(/[^0-9]/g, '');
-    const dir = path.join(SUBBOTS_DIR, clean);
-    return {
-        clean,
-        dir,
-        authDir: path.join(dir, 'auth_info'),
-        groupsFile: path.join(dir, 'groups_config.json')
-    };
-}
-
-function loadSubCfg(groupsFile) {
-    try {
-        const raw = JSON.parse(fs.readFileSync(groupsFile, 'utf8'));
-        return {
-            groups: Array.isArray(raw.groups) ? raw.groups : [],
-            message: raw.message || '',
-            currentBlock: Number.isInteger(raw.currentBlock) ? raw.currentBlock : 0,
-            promoActive: Boolean(raw.promoActive),
-            monitorGroup: raw.monitorGroup || ''
-        };
-    } catch {
-        return {
-            groups: [],
-            message: '',
-            currentBlock: 0,
-            promoActive: false,
-            monitorGroup: ''
-        };
-    }
-}
-
-function saveSubCfg(groupsFile, cfg) {
-    fs.writeFileSync(groupsFile, JSON.stringify(cfg, null, 2));
+function isAuthorized(msg, cleanPhone, adminsFile) {
+  if (msg.key?.fromMe) return true;
+  const jid = msg.key?.participant || msg.key?.remoteJid || '';
+  const num = jid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+  if (!num) return false;
+  if (num === cleanPhone) return true;
+  const loc = loadJson(adminsFile).map((x) => String(x).replace(/[^0-9]/g, ''));
+  const glob = loadJson(path.join(__dirname, 'admins.json')).map((x) => String(x).replace(/[^0-9]/g, ''));
+  return loc.includes(num) || glob.includes(num);
 }
 
 function extractText(msg) {
-    const m = msg.message || {};
-    return (
-        m.conversation ||
-        m.extendedTextMessage?.text ||
-        m.imageMessage?.caption ||
-        m.videoMessage?.caption ||
-        ''
-    ).trim();
+  const m = msg?.message || {};
+  return (m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption || m.videoMessage?.caption || '').trim();
 }
 
-function startSubScheduler(phoneNumber, groupsFile) {
-    if (startedSchedulers.has(phoneNumber)) return;
-    startedSchedulers.add(phoneNumber);
+function scheduleReconnect(clean, ms = 8000) {
+  if (reconnectTimers.has(clean)) return;
+  reconnectTimers.set(clean, setTimeout(() => {
+    reconnectTimers.delete(clean);
+    startSubbot(clean).catch((e) => console.error('[SUBBOT:' + clean + '] Reconectar error:', e?.message || e));
+  }, ms));
+}
 
-    const runCycle = async () => {
-        const sock = activeSubbots.get(phoneNumber);
-        if (!sock) return;
-
-        const cfg = loadSubCfg(groupsFile);
-        if (!cfg.promoActive || !cfg.message || !cfg.groups.length) return;
-
-        const totalBlocks = Math.ceil(cfg.groups.length / 5);
-        if (cfg.currentBlock >= totalBlocks) cfg.currentBlock = 0;
-
-        const start = cfg.currentBlock * 5;
-        const blockGroups = cfg.groups.slice(start, start + 5);
-        const blockNum = cfg.currentBlock + 1;
-
-        console.log(`[SUBBOT:${phoneNumber}] Bloque ${blockNum}/${totalBlocks} (${blockGroups.length} grupos)`);
-
-        let sentCount = 0;
-        for (const g of blockGroups) {
-            try {
-                await sock.sendMessage(g.id, { text: cfg.message });
-                sentCount++;
-                await new Promise((r) => setTimeout(r, 2000));
-            } catch (e) {
-                console.error(`[SUBBOT:${phoneNumber}] Error enviando a ${g.id}:`, e?.message || e);
-            }
-        }
-
-        if (cfg.monitorGroup) {
-            try {
-                const icon = sentCount === blockGroups.length ? '✅' : '⚠️';
-                await sock.sendMessage(cfg.monitorGroup, {
-                    text: `PROMOCIÓN DE BLOQUE ${blockNum}:\n\nGrupos: ${sentCount}/${blockGroups.length} ${icon}`
-                });
-            } catch (eMon) {
-                console.error(`[SUBBOT:${phoneNumber}] Error monitor:`, eMon?.message || eMon);
-            }
-        }
-
-        cfg.currentBlock = (cfg.currentBlock + 1) % totalBlocks;
-        saveSubCfg(groupsFile, cfg);
-    };
-
-    setInterval(runCycle, 20 * 60 * 1000);
-    activeSubbots.set(phoneNumber + ':runNow', runCycle);
+async function safeSend(sock, jid, content) {
+  const res = await sock.sendMessage(jid, content);
+  if (res?.key?.id) {
+    sentByBot.add(res.key.id);
+    if (sentByBot.size > 300) sentByBot.delete(sentByBot.values().next().value);
+  }
+  return res;
 }
 
 async function startSubbot(phoneNumber, notifyJid = null, mainSock = null) {
-    const { clean, dir, authDir, groupsFile } = getSubbotPaths(phoneNumber);
-    if (!clean) throw new Error('Número inválido.');
+  const { clean, dir, authDir, channelsFile, adminsFile } = getSubbotPaths(phoneNumber);
+  if (!clean) throw new Error('Numero invalido.');
+  const prev = activeSubbots.get(clean);
+  if (prev?.ws?.close) { try { prev.ws.close(); } catch {} }
+  ensureDir(dir); ensureDir(authDir);
+  if (!fs.existsSync(channelsFile)) saveJson(channelsFile, []);
+  if (!fs.existsSync(adminsFile)) saveJson(adminsFile, []);
 
-    ensureDir(dir);
-    ensureDir(authDir);
-    if (!fs.existsSync(groupsFile)) {
-        saveSubCfg(groupsFile, loadSubCfg(groupsFile));
+  const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  const { version } = await fetchLatestBaileysVersion();
+  const sock = makeWASocket({
+    version, logger: pino({ level: 'silent' }), auth: state,
+    browser: ['Ubuntu', 'Chrome', '20.0.04'],
+    syncFullHistory: false, shouldSyncHistoryMessage: () => false
+  });
+
+  let connectedAt = Math.floor(Date.now() / 1000);
+  if (mainSock && notifyJid) subbotNotifyTargets.set(clean, { mainSock, notifyJid, notified: false });
+  activeSubbots.set(clean, sock);
+  subbotMeta.set(clean, { phone: clean, linkedAt: connectedAt, connected: false });
+
+  if (!sock.authState.creds.registered) {
+    setTimeout(async () => {
+      try {
+        const code = await sock.requestPairingCode(clean);
+        console.log('[SUBBOT:' + clean + '] Codigo: ' + code);
+        if (mainSock && notifyJid) await mainSock.sendMessage(notifyJid, { text: '*SUB-BOT PREPARADO*\n\n- Numero: +' + clean + '\n- Codigo: *' + code + '*' });
+      } catch (e) { console.error('[SUBBOT:' + clean + '] Error codigo:', e?.message || e); }
+    }, 3000);
+  }
+
+  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('messaging-history.set', () => {});
+  sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
+    if (connection === 'open') {
+      connectedAt = Math.floor(Date.now() / 1000);
+      console.log('[SUBBOT:' + clean + '] Conectado.');
+      if (subbotMeta.has(clean)) subbotMeta.get(clean).connected = true;
+      const t = subbotNotifyTargets.get(clean);
+      if (t?.mainSock && t?.notifyJid && !t.notified) {
+        t.notified = true;
+        t.mainSock.sendMessage(t.notifyJid, { text: '*SUB-BOT EN LINEA*\n\n- Numero: +' + clean }).catch(() => {});
+      }
+    } else if (connection === 'close') {
+      const code = lastDisconnect?.error?.output?.statusCode;
+      if (subbotMeta.has(clean)) subbotMeta.get(clean).connected = false;
+      if (code !== DisconnectReason.loggedOut) scheduleReconnect(clean, code === 440 ? 15000 : 6000);
     }
-
-    const { state, saveCreds } = await useMultiFileAuthState(authDir);
-    const { version } = await fetchLatestBaileysVersion();
-
-    const sock = makeWASocket({
-        version,
-        logger: pino({ level: 'silent' }),
-        auth: state,
-        browser: ['Ubuntu', 'Chrome', '20.0.04'],
-        syncFullHistory: false
-    });
-
-    const linkedAt = Math.floor(Date.now() / 1000);
-    activeSubbots.set(clean, sock);
-    subbotMeta.set(clean, { phone: clean, linkedAt, connected: false });
-    startSubScheduler(clean, groupsFile);
-
-    if (!sock.authState.creds.registered) {
-        setTimeout(async () => {
-            try {
-                const code = await sock.requestPairingCode(clean);
-                console.log(`[SUBBOT:${clean}] Código de vinculación: ${code}`);
-                if (mainSock && notifyJid) {
-                    subbotNotifyTargets.set(clean, { mainSock, notifyJid });
-                    await mainSock.sendMessage(notifyJid, {
-                        text: `🤖 *SUB-BOT PREPARADO*\n\n• *Número:* +${clean}\n• *Código de vinculación:* *${code}*\n\nEntrégale este código para vincular su sesión. Su lista de grupos, mensaje y monitor serán independientes.`
-                    });
-                }
-            } catch (err) {
-                console.error(`[SUBBOT:${clean}] Error generando código:`, err?.message || err);
-                if (mainSock && notifyJid) {
-                    await mainSock.sendMessage(notifyJid, {
-                        text: `❌ No pude generar el código para +${clean}: ${err?.message || err}`
-                    });
-                }
-            }
-        }, 3000);
-    }
-
-    sock.ev.on('creds.update', saveCreds);
-    sock.ev.on('messaging-history.set', () => {
-        // Ignorar historial previo para no cargar datos antiguos
-    });
-
-    sock.ev.on('connection.update', (update) => {
-        const { connection, lastDisconnect } = update;
-        if (connection === 'open') {
-            if (subbotMeta.has(clean)) subbotMeta.get(clean).connected = true;
-         console.log(`[SUBBOT:${clean}] Conectado.`);
-         const target = subbotNotifyTargets.get(clean);
-         if (target?.mainSock && target?.notifyJid && !target.notified) {
-             target.notified = true;
-             target.mainSock.sendMessage(target.notifyJid, {
-                 text: `✅ *SUB-BOT VINCULADO Y EN LÍNEA*\n\n• *Número:* +${clean}\n• *Estado:* Conectado y listo para usar.`
-             }).catch(() => {});
-         }
-        } else if (connection === 'close') {
-            const statusCode = lastDisconnect?.error?.output?.statusCode;
-            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-            console.log(`[SUBBOT:${clean}] Desconectado (${statusCode}). Reconectar: ${shouldReconnect}`);
-            if (subbotMeta.has(clean)) subbotMeta.get(clean).connected = false;
-            if (shouldReconnect) {
-                setTimeout(() => startSubbot(clean).catch(() => {}), 4000);
-            }
-        }
-    });
+  });
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return;
-        const msg = messages[0];
-        const metaInfo = subbotMeta.get(clean);
-        const msgTs = Number(msg?.messageTimestamp || 0);
-        if (metaInfo?.linkedAt && msgTs && msgTs < metaInfo.linkedAt) return;
-        if (!msg?.message || msg.key?.fromMe) return;
+    if (type !== 'notify') return;
+    const msg = messages?.[0];
+    if (!msg?.message || sentByBot.has(msg.key?.id)) return;
+    const msgTs = Number(msg.messageTimestamp?.low || msg.messageTimestamp || 0);
+    if (msgTs && msgTs < connectedAt) return;
 
-        const remoteJid = msg.key.remoteJid;
-        const text = extractText(msg);
-        if (!text.startsWith('!')) return;
+    const rawAuSt = msg.message?.audioStickerMessage;
+    if (rawAuSt && msg.key?.id) {
+      audioStCache.set(msg.key.id, rawAuSt);
+      if (audioStCache.size > 200) audioStCache.delete(audioStCache.keys().next().value);
+    }
+    const remoteJid = msg.key.remoteJid;
+    const text = extractText(msg);
+    if (!remoteJid || !text.startsWith('!') || !isAuthorized(msg, clean, adminsFile)) return;
+    const lower = text.toLowerCase();
+    const channels = loadJson(channelsFile);
 
-        const lower = text.toLowerCase();
-        const cfg = loadSubCfg(groupsFile);
-
-        if (lower.startsWith('!agggrupo')) {
-            const match = text.match(/chat\.whatsapp\.com\/([0-9A-Za-z]{20,24})/);
-            if (!match) {
-                await sock.sendMessage(remoteJid, { text: '⚠️ Envía un enlace válido de grupo.' });
-                return;
-            }
-            const inviteCode = match[1];
-            try {
-                const jid = await sock.groupAcceptInvite(inviteCode);
-                const meta = await sock.groupMetadata(jid).catch(() => ({}));
-                if (!cfg.groups.some((g) => g.id === jid)) {
-                    cfg.groups.push({ id: jid, name: meta.subject || jid, inviteCode });
-                    saveSubCfg(groupsFile, cfg);
-                }
-                const blockNum = Math.ceil(cfg.groups.length / 5);
-                await sock.sendMessage(remoteJid, {
-                    text: `✅ Grupo agregado a *Bloque ${blockNum}* (${cfg.groups.length} grupos en este sub-bot).`
-                });
-            } catch (e) {
-                await sock.sendMessage(remoteJid, { text: `❌ No pude agregar el grupo: ${e?.message || e}` });
-            }
-            return;
+    try {
+      if (lower === '!menu') { await safeSend(sock, remoteJid, { text: MENU_TEXT }); return; }
+      if (lower === '!canales') {
+        const txt = channels.length ? '*CANALES REGISTRADOS*\n\n' + channels.map((c, i) => (i + 1) + '. *' + (c.name || c.id) + '* (' + c.id + ')').join('\n') : 'No hay canales registrados.';
+        await safeSend(sock, remoteJid, { text: txt }); return;
+      }
+      if (lower.startsWith('!aggcanal')) {
+        const arg = text.slice(9).trim();
+        const jm = arg.match(/([0-9]+@newsletter)/);
+        const um = arg.match(/https?:\/\/(?:www\.)?whatsapp\.com\/channel\/([0-9A-Za-z]+)/);
+        let chId = jm ? jm[1] : null, chName = '';
+        if (!chId && um && typeof sock.newsletterMetadata === 'function') {
+          const meta = await sock.newsletterMetadata('invite', um[1]);
+          chId = meta?.id; chName = arg.replace(um[0], '').trim() || meta?.thread_metadata?.name?.text || chId;
+        } else if (chId) { chName = arg.replace(chId, '').trim() || chId; }
+        if (!chId) { await safeSend(sock, remoteJid, { text: 'Envia el ID (@newsletter) o enlace del canal.' }); return; }
+        if (!channels.some((c) => c.id === chId)) { channels.push({ id: chId, name: chName }); saveJson(channelsFile, channels); }
+        await safeSend(sock, remoteJid, { text: 'Canal agregado: *' + chName + '*' }); return;
+      }
+      if (lower.startsWith('!delcanal')) {
+        const t = text.slice(9).trim();
+        if (!t) { await safeSend(sock, remoteJid, { text: 'Indica el ID o numero del canal.' }); return; }
+        const idx = Number(t) - 1;
+        const next = (!Number.isNaN(idx) && idx >= 0 && idx < channels.length) ? channels.filter((_, i) => i !== idx) : channels.filter((c) => c.id !== t && c.name !== t);
+        saveJson(channelsFile, next); await safeSend(sock, remoteJid, { text: 'Lista de canales actualizada.' }); return;
+      }
+      if (lower.startsWith('!stsubir') || lower.startsWith('!subiraudio')) {
+        const isSt = lower.startsWith('!stsubir');
+        const ctx = msg.message?.extendedTextMessage?.contextInfo || {};
+        const qm = ctx.quotedMessage || msg.message;
+        const cached = ctx.stanzaId ? audioStCache.get(ctx.stanzaId) : null;
+        const auStProto = cached?.message?.stickerMessage || qm?.audioStickerMessage?.message?.stickerMessage || null;
+        const stObj = qm?.stickerMessage || null, auObj = qm?.audioMessage || null;
+        if (isSt && !auStProto && !stObj) { await safeSend(sock, remoteJid, { text: 'Responde a un sticker con !stsubir.' }); return; }
+        if (!isSt && !auObj) { await safeSend(sock, remoteJid, { text: 'Responde a un audio con !subiraudio.' }); return; }
+        if (!channels.length) { await safeSend(sock, remoteJid, { text: 'No hay canales registrados.' }); return; }
+        let ok = 0;
+        if (isSt && auStProto) {
+          for (const ch of channels) { try { await sock.relayMessage(ch.id, { audioStickerMessage: { message: { stickerMessage: auStProto } } }, {}); ok++; } catch {} }
+        } else {
+          const keyRef = ctx.quotedMessage ? { remoteJid, fromMe: false, id: ctx.stanzaId || msg.key.id, participant: ctx.participant || msg.key.participant } : msg.key;
+          const buf = await downloadMediaMessage({ key: keyRef, message: isSt ? { stickerMessage: stObj } : { audioMessage: auObj } }, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }).catch(() => null);
+          if (buf) for (const ch of channels) { try { await sock.sendMessage(ch.id, isSt ? { sticker: buf } : { audio: buf, mimetype: auObj.mimetype || 'audio/mp4', ptt: Boolean(auObj.ptt) }); ok++; } catch {} }
         }
-
-        if (lower.startsWith('!delgrupo')) {
-            const match = text.match(/chat\.whatsapp\.com\/([0-9A-Za-z]{20,24})/);
-            if (!match) {
-                await sock.sendMessage(remoteJid, { text: '⚠️ Envía el enlace del grupo a quitar.' });
-                return;
-            }
-            const before = cfg.groups.length;
-            cfg.groups = cfg.groups.filter((g) => g.inviteCode !== match[1]);
-            saveSubCfg(groupsFile, cfg);
-            await sock.sendMessage(remoteJid, {
-                text: cfg.groups.length < before ? '🗑️ Grupo eliminado de la lista de este sub-bot.' : '⚠️ Ese grupo no estaba en la lista.'
-            });
-            return;
-        }
-
-        if (lower.startsWith('!mensaje')) {
-            const body = text.slice(8).trim();
-            if (!body) {
-                await sock.sendMessage(remoteJid, { text: '⚠️ Escribe el mensaje después de *!mensaje*.' });
-                return;
-            }
-            cfg.message = body;
-            saveSubCfg(groupsFile, cfg);
-            await sock.sendMessage(remoteJid, { text: '✅ Mensaje guardado para este sub-bot (bloques de 5 grupos cada 20 minutos).' });
-            return;
-        }
-
-        if (lower === '!delmensaje') {
-            cfg.message = '';
-            cfg.promoActive = false;
-            saveSubCfg(groupsFile, cfg);
-            await sock.sendMessage(remoteJid, { text: '🗑️ Mensaje borrado y envíos pausados en este sub-bot.' });
-            return;
-        }
-
-        if (lower === '!promocionar' || lower === '!promociónar') {
-            if (!cfg.message || !cfg.groups.length) {
-                await sock.sendMessage(remoteJid, { text: '⚠️ Configura *!mensaje* y agrega grupos con *!agggrupo* primero.' });
-                return;
-            }
-            cfg.promoActive = true;
-            saveSubCfg(groupsFile, cfg);
-            await sock.sendMessage(remoteJid, { text: '✅ Ciclo de promoción *ACTIVADO* en este sub-bot (cada 20 minutos).' });
-            const runNow = activeSubbots.get(clean + ':runNow');
-            if (runNow) runNow();
-            return;
-        }
-
-        if (lower === '!stoppromo') {
-            cfg.promoActive = false;
-            saveSubCfg(groupsFile, cfg);
-            await sock.sendMessage(remoteJid, { text: '🛑 Ciclo de promoción *DETENIDO* en este sub-bot.' });
-            return;
-        }
-
-        if (lower.startsWith('!monitor')) {
-            const match = text.match(/chat\.whatsapp\.com\/([0-9A-Za-z]{20,24})/);
-            if (!match) {
-                if (remoteJid.endsWith('@g.us')) {
-                    cfg.monitorGroup = remoteJid;
-                    saveSubCfg(groupsFile, cfg);
-                    await sock.sendMessage(remoteJid, { text: '✅ *Este grupo* quedó como monitor de este sub-bot.' });
-                    return;
-                }
-                await sock.sendMessage(remoteJid, { text: '⚠️ Usa *!monitor* dentro del grupo o envía *!monitor <enlace>*.' });
-                return;
-            }
-            try {
-                const monJid = await sock.groupAcceptInvite(match[1]);
-                cfg.monitorGroup = monJid;
-                saveSubCfg(groupsFile, cfg);
-                await sock.sendMessage(remoteJid, { text: '✅ Grupo monitor configurado para este sub-bot.' });
-            } catch (e) {
-                await sock.sendMessage(remoteJid, { text: `❌ No pude configurar el monitor: ${e?.message || e}` });
-            }
-        }
-    });
-
-    return sock;
+        await safeSend(sock, remoteJid, { text: (isSt ? 'Sticker' : 'Audio') + ' enviado a ' + ok + '/' + channels.length + ' canales.' });
+      }
+    } catch (e) { await safeSend(sock, remoteJid, { text: 'Error: ' + (e?.message || e) }).catch(() => {}); }
+  });
+  return sock;
 }
 
 async function initSubbots(mainSock) {
-    ensureDir(SUBBOTS_DIR);
-    const entries = fs.readdirSync(SUBBOTS_DIR, { withFileTypes: true });
-    for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const phone = entry.name.replace(/[^0-9]/g, '');
-        if (!phone) continue;
-        const authCreds = path.join(SUBBOTS_DIR, phone, 'auth_info', 'creds.json');
-        if (fs.existsSync(authCreds)) {
-            startSubbot(phone, null, mainSock).catch((e) => {
-                console.error(`[SUBBOT:${phone}] Error al auto-iniciar:`, e?.message || e);
-            });
-        }
-    }
+  ensureDir(SUBBOTS_DIR);
+  for (const e of fs.readdirSync(SUBBOTS_DIR, { withFileTypes: true })) {
+    const p = e.isDirectory() ? e.name.replace(/[^0-9]/g, '') : '';
+    if (p && fs.existsSync(path.join(SUBBOTS_DIR, p, 'auth_info', 'creds.json'))) startSubbot(p, null, mainSock).catch(() => {});
+  }
 }
 
-
-function getSubbotsStatus() {
-    const list = [];
-    for (const [phone, meta] of subbotMeta.entries()) {
-        list.push({
-            phone,
-            connected: Boolean(meta.connected),
-            linkedAt: meta.linkedAt
-        });
-    }
-    return list;
-}
+const getSubbotsStatus = () => [...subbotMeta.values()].map((m) => ({ phone: m.phone, connected: Boolean(m.connected), linkedAt: m.linkedAt }));
 
 async function restartAllSubbots(mainSock = null) {
-    const phones = new Set();
-    for (const phone of activeSubbots.keys()) {
-        if (!phone.endsWith(':runNow')) phones.add(phone);
-    }
-    if (fs.existsSync(SUBBOTS_DIR)) {
-        for (const entry of fs.readdirSync(SUBBOTS_DIR, { withFileTypes: true })) {
-            if (entry.isDirectory()) {
-                const clean = entry.name.replace(/[^0-9]/g, '');
-                if (clean) phones.add(clean);
-            }
-        }
-    }
-
-    for (const phone of phones) {
-        const sock = activeSubbots.get(phone);
-        if (sock?.ws?.close) {
-            try { sock.ws.close(); } catch {}
-        } else if (sock?.end) {
-            try { sock.end(undefined); } catch {}
-        }
-        activeSubbots.delete(phone);
-        activeSubbots.delete(phone + ':runNow');
-        startedSchedulers.delete(phone);
-    }
-
-    await new Promise((r) => setTimeout(r, 1500));
-    await initSubbots(mainSock);
-    return [...phones];
+  const phones = new Set(activeSubbots.keys());
+  if (fs.existsSync(SUBBOTS_DIR)) for (const e of fs.readdirSync(SUBBOTS_DIR, { withFileTypes: true })) { const c = e.name.replace(/[^0-9]/g, ''); if (e.isDirectory() && c) phones.add(c); }
+  for (const p of phones) {
+    if (reconnectTimers.has(p)) { clearTimeout(reconnectTimers.get(p)); reconnectTimers.delete(p); }
+    const s = activeSubbots.get(p); if (s?.ws?.close) { try { s.ws.close(); } catch {} }
+    activeSubbots.delete(p);
+  }
+  await new Promise((r) => setTimeout(r, 1500));
+  await initSubbots(mainSock);
+  return [...phones];
 }
 
-module.exports = { startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots };
+function deleteSubbot(p) {
+  const { clean, dir } = getSubbotPaths(p);
+  if (!clean) return false;
+  if (reconnectTimers.has(clean)) { clearTimeout(reconnectTimers.get(clean)); reconnectTimers.delete(clean); }
+  const s = activeSubbots.get(clean); if (s?.ws?.close) { try { s.ws.close(); } catch {} }
+  activeSubbots.delete(clean); subbotMeta.delete(clean); subbotNotifyTargets.delete(clean);
+  if (fs.existsSync(dir)) { fs.rmSync(dir, { recursive: true, force: true }); return true; }
+  return false;
+}
+
+module.exports = { startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots, deleteSubbot };

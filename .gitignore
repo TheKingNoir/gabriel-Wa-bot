@@ -5,3 +5,7 @@ baileys_auth*/
 *.log
 *.db
 .env
+
+subbots/
+*.bak
+.restart_jid
