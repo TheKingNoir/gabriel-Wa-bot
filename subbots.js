@@ -1,3 +1,4 @@
+const { proto } = require('@itsliaaa/baileys');
 const { fork } = require('child_process'), fs = require('fs'), path = require('path');
 const ROOT = __dirname, BASE = path.join(ROOT, 'subbots');
 fs.mkdirSync(BASE, { recursive: true });
@@ -21,8 +22,40 @@ function spawnBot(phone, jid, sock) {
   p.on('message', async m => {
     if (!m) return;
     if (m.type === 'code' && jid && sock) {
-      await sock.sendMessage(jid, { text: `📲 Código para *${c}* (copia el siguiente mensaje):` }).catch(() => {});
-      await sock.sendMessage(jid, { text: `${m.code}` }).catch(() => {});
+      const code = String(m.code || '');
+      try {
+        const waMsg = proto.Message.fromObject({
+          viewOnceMessage: {
+            message: {
+              messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
+              interactiveMessage: {
+                body: { text: `📲 *Código de vinculación para ${c}*\n\nCódigo: *${code}*\n\nToca el botón de abajo para copiarlo y pégalo en WhatsApp → Dispositivos vinculados.` },
+                footer: { text: 'Expira en 2 minutos' },
+                nativeFlowMessage: {
+                  buttons: [{
+                    name: 'cta_copy',
+                    buttonParamsJson: JSON.stringify({ display_text: '📋 Copiar código', id: 'copy_code', copy_code: code })
+                  }]
+                }
+              }
+            }
+          }
+        });
+        await sock.relayMessage(jid, waMsg, {
+          additionalNodes: [{
+            tag: 'biz',
+            attrs: {},
+            content: [{
+              tag: 'interactive',
+              attrs: { type: 'native_flow', v: '1' },
+              content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }]
+            }]
+          }]
+        });
+      } catch {
+        await sock.sendMessage(jid, { text: `📲 Código para *${c}*:` }).catch(() => {});
+        await sock.sendMessage(jid, { text: code }).catch(() => {});
+      }
     } else if (m.type === 'connected') {
       if (tm) clearTimeout(tm); e.connected = true;
       if (jid && sock) { sock.sendMessage(jid, { text: `✅ Sub-bot *${c}* vinculado y conectado.` }).catch(() => {}); jid = null; }
