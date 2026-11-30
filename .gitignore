@@ -1,11 +1,13 @@
-node_modules/
-auth*/
-session*/
-baileys_auth*/
-*.log
-*.db
-.env
 
-subbots/
 *.bak
+*.bak*
+*.db
+*.log
+.env
 .restart_jid
+auth*/
+auth_info/
+baileys_auth*/
+node_modules/
+session*/
+subbots/

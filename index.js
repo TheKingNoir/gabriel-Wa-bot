@@ -1,4 +1,6 @@
-const { startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots, deleteSubbot } = require('./subbots');
+const { handleStAudio } = require('./staudio');
+const IS_SUBBOT = process.env.SUBBOT_MODE === '1';
+const { startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots, deleteSubbot } = (IS_SUBBOT ? {} : require('./subbots'));
 
 const BOT_CFG_FILE = './bot_config.json';
 const BANNER_FILE = './banner.jpg';
@@ -153,11 +155,10 @@ async function startBot() {
     });
 
     if (!sock.authState.creds.registered) {
-        const phoneNumber = await askQuestion('\nIngresa tu numero con codigo de pais sin + ni espacios: ');
+        const phoneNumber = (IS_SUBBOT ? process.env.SUBBOT_PHONE : await askQuestion('\nIngresa tu numero con codigo de pais sin + ni espacios: '));
         const cleanNumber = phoneNumber.replace(/[^0-9]/g, '');
         setTimeout(async () => {
-            const code = await sock.requestPairingCode(cleanNumber);
-            console.log(`\n>>> TU CODIGO DE VINCULACION: ${code} <<<\n`);
+            try { const code = await sock.requestPairingCode(cleanNumber); if (IS_SUBBOT) process.send?.({ type: 'code', code }); console.log('\n>>> TU CODIGO: ' + code + ' <<<\n'); } catch (e) { if (IS_SUBBOT) { process.send?.({ type: 'error', msg: e?.message || 'No se pudo generar código' }); process.exit(1); } }
         }, 3000);
     }
 
@@ -166,10 +167,10 @@ async function startBot() {
     sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
         if (connection === 'close') {
             const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-            if (shouldReconnect) startBot();
+            if (shouldReconnect) startBot(); else if (IS_SUBBOT) { process.send?.({ type: 'loggedOut' }); process.exit(0); }
         } else if (connection === 'open') {
         if (fs.existsSync('.restart_jid')) { const rj = fs.readFileSync('.restart_jid', 'utf8').trim(); fs.unlinkSync('.restart_jid'); if (rj) sock.sendMessage(rj, { text: 'Bot principal reiniciado ✅' }).catch(() => {}); }
-        initSubbots(sock).catch(() => {});
+        if (IS_SUBBOT) process.send?.({ type: 'connected' }); else initSubbots(sock).catch(() => {});
             console.log('\n[OK] Bot conectado con soporte de LIDs, Stickers con sonido y Audios en Canales.\n');
         }
     });
@@ -212,8 +213,8 @@ async function startBot() {
 
         const remoteJid = msg.key.remoteJid;
         const mContent = msg.message?.ephemeralMessage?.message || msg.message?.viewOnceMessage?.message || msg.message;
-    const text = (mContent?.conversation || mContent?.extendedTextMessage?.text || mContent?.imageMessage?.caption || '').trim();
-        const lower = text.toLowerCase();
+    const text = (mContent?.conversation || mContent?.extendedTextMessage?.text || mContent?.imageMessage?.caption || mContent?.videoMessage?.caption || '').trim();
+        const lower = text.toLowerCase(); if (IS_SUBBOT && /^!(serbot|bots|restartbots|delbot|delsesion)(\s|$)/.test(lower.trim())) return sock.sendMessage(remoteJid, { text: 'Solo el bot principal puede usar este comando.' }, { quoted: msg });
 
         
         // === COMANDO: !menu (público para cualquiera) ===
@@ -255,8 +256,10 @@ async function startBot() {
 > Agregar un canal.
 • *!delcanal <enlace>*
 > Quitar un canal.
-• *!stsubir*
-> Subir sticker (normal o con sonido) a canales.
+• *!stsubir [núm]*
+> Subir sticker (normal o con sonido) a todos o a un canal.
+• *!staudio*
+> Crear sticker con sonido (desde video o sticker + audio).
 • *!subiraudio*
 > Subir audio a canales.
 • *!id*
@@ -298,7 +301,7 @@ async function startBot() {
         }
 
         // === FILTRO DE PERMISOS PARA TODOS LOS DEMÁS COMANDOS ===
-        if (lower.startsWith('!') && !isAuthorized(msg)) {
+        if (lower.startsWith('!') && lower !== '!staudio' && !isAuthorized(msg)) {
             return;
         }
 
@@ -676,10 +679,12 @@ async function startBot() {
         }
 
         // === COMANDO: !stsubir (stickers normales y con sonido) ===
-        if (lower === "!stsubir") {
+        if(lower==='!stsubir'||lower.startsWith('!stsubir ')){
             if (channels.length === 0) {
                 return sock.sendMessage(remoteJid, { text: "No tienes canales en la lista. Agrega uno primero con *!aggcanal*" }, { quoted: msg });
             }
+const stArg=lower.slice(8).trim();let targetCh=channels;if(stArg){const chIdx=/^\d+$/.test(stArg)?+stArg-1:-1;if(chIdx<0||chIdx>=channels.length)return sock.sendMessage(remoteJid,{text:'Canal invalido (1 a '+channels.length+')'},{quoted:msg});targetCh=[channels[chIdx]];}
+
 
             const ctx = msg.message.extendedTextMessage?.contextInfo;
             const quoted = ctx?.quotedMessage;
@@ -691,7 +696,7 @@ async function startBot() {
                 return sock.sendMessage(remoteJid, { text: "Debes responder directamente a un *sticker* (normal o con sonido) con *!stsubir*." }, { quoted: msg });
             }
 
-            await sock.sendMessage(remoteJid, { text: `Subiendo sticker${audioSticker ? " con sonido" : ""} a ${channels.length} canal(es)...` }, { quoted: msg });
+            await sock.sendMessage(remoteJid, { text: `Subiendo sticker${audioSticker ? " con sonido" : ""} a ${targetCh.length} canal(es)...` }, { quoted: msg });
 
             try {
                 const { prepareWAMessageMedia, proto } = require("@itsliaaa/baileys");
@@ -717,7 +722,7 @@ async function startBot() {
                 let ok = 0;
                 let failed = [];
 
-                for (const ch of channels) {
+                for(const ch of targetCh) {
                     try {
                         if (auBuf) {
                             const stMedia = await prepareWAMessageMedia(
@@ -749,7 +754,7 @@ async function startBot() {
                     }
                 }
 
-                let resumen = `Listo: subido a ${ok}/${channels.length} canal(es).`;
+                let resumen = `Listo: subido a ${ok}/${targetCh.length} canal(es).`;
                 if (failed.length) resumen += `\nFallaron: ${failed.join(", ")}`;
                 return sock.sendMessage(remoteJid, { text: resumen }, { quoted: msg });
             } catch (err) {
@@ -759,7 +764,11 @@ async function startBot() {
         }
 
         // === COMANDO: !subiraudio (notas de voz y audios) ===
-        if (lower === '!subiraudio') {
+        if (lower === '!staudio') {
+        await handleStAudio(sock, msg, remoteJid, recentAudioStickers);
+        return;
+      }
+      if (lower === '!subiraudio') {
             if (channels.length === 0) {
                 return sock.sendMessage(remoteJid, { text: 'No tienes canales en la lista. Agrega uno primero con *!aggcanal*' }, { quoted: msg });
             }
