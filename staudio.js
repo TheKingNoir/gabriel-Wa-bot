@@ -22,6 +22,59 @@ async function addExif(buf, tmp) {
   finally { [fIn, fEx, fOut].forEach(f => { try { fs.unlinkSync(f); } catch {} }); }
 }
 
+const MAX_ST_BYTES = 450000;
+
+async function videoToWebp(fIn, fW) {
+  const presets = [
+    ['6', '12', '40', '512'],
+    ['6', '10', '28', '512'],
+    ['5', '8',  '18', '512'],
+    ['4', '8',  '12', '384'],
+    ['3', '6',  '8',  '320'],
+    ['2', '5',  '5',  '256']
+  ];
+  for (const [t, fps, q, sz] of presets) {
+    const vf = sz === '512'
+      ? `scale=512:512:force_original_aspect_ratio=decrease,fps=${fps},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
+      : `scale=${sz}:${sz}:force_original_aspect_ratio=decrease,fps=${fps},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+    await run('ffmpeg', ['-y', '-i', fIn, '-t', t, '-vf', vf, '-vcodec', 'libwebp', '-lossless', '0', '-q:v', q, '-compression_level', '6', '-loop', '0', '-an', '-vsync', '0', fW]);
+    if (fs.existsSync(fW) && fs.statSync(fW).size <= MAX_ST_BYTES) break;
+  }
+}
+
+async function limitAnimWebp(buf, tmp) {
+  if (buf.length <= MAX_ST_BYTES) return buf;
+  const fIn = tmp('lim_in.webp'), fOut = tmp('lim_out.webp'), frFiles = [];
+  try {
+    fs.writeFileSync(fIn, buf);
+    const { stdout } = await run('webpmux', ['-info', fIn]);
+    const frames = [];
+    for (const line of stdout.split('\n')) {
+      const m = line.match(/^\s*(\d+):\s+\d+\s+\d+\s+\w+\s+(\d+)\s+(\d+)\s+(\d+)\s+(\w+)\s+(\w+)/);
+      if (m) frames.push({ idx: m[1], x: m[2], y: m[3], dur: m[4], disp: m[5] === 'background' ? '1' : '0', blend: m[6] === 'yes' ? '+b' : '-b' });
+    }
+    if (frames.length < 2) return buf;
+    for (const fr of frames) {
+      const f = tmp('fr_' + fr.idx + '.webp');
+      frFiles.push(f);
+      await run('webpmux', ['-get', 'frame', fr.idx, fIn, '-o', f]);
+    }
+    for (const ratio of [0.75, 0.55, 0.4, 0.25]) {
+      const keep = Math.max(2, Math.floor(frames.length * ratio));
+      const args = [];
+      for (let i = 0; i < keep; i++) {
+        const fr = frames[i];
+        args.push('-frame', frFiles[i], `+${fr.dur}+${fr.x}+${fr.y}+${fr.disp}${fr.blend}`);
+      }
+      args.push('-loop', '0', '-o', fOut);
+      await run('webpmux', args);
+      if (fs.existsSync(fOut) && fs.statSync(fOut).size <= MAX_ST_BYTES) return fs.readFileSync(fOut);
+    }
+    return fs.existsSync(fOut) ? fs.readFileSync(fOut) : buf;
+  } catch { return buf; }
+  finally { [fIn, fOut, ...frFiles].forEach(f => { try { fs.unlinkSync(f); } catch {} }); }
+}
+
 async function sendAudioSticker(sock, jid, stBuf, auBuf, isAnimated, seconds, cache) {
   const stMedia = await prepareWAMessageMedia({ sticker: stBuf, mimetype: 'image/webp', isAnimated, width: 64, height: 64 }, { upload: sock.waUploadToServer, jid });
   const auMedia = await prepareWAMessageMedia({ audio: auBuf, mimetype: 'audio/ogg; codecs=opus', seconds: seconds || 5 }, { upload: sock.waUploadToServer, jid });
@@ -49,8 +102,7 @@ async function handleStAudio(sock, msg, remoteJid, cache) {
     const fIn = tmp('mp4'), fW = tmp('webp'), fA = tmp('ogg');
     try {
       fs.writeFileSync(fIn, await dl('videoMessage', vid, !m.videoMessage));
-      await run('ffmpeg', ['-y', '-i', fIn, '-t', '6', '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,fps=10,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000', '-vcodec', 'libwebp', '-lossless', '0', '-q:v', '30', '-compression_level', '6', '-loop', '0', '-an', '-vsync', '0', fW]);
-      if (fs.statSync(fW).size > 480000) await run('ffmpeg', ['-y', '-i', fIn, '-t', '5', '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,fps=8,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000', '-vcodec', 'libwebp', '-lossless', '0', '-q:v', '15', '-compression_level', '6', '-loop', '0', '-an', '-vsync', '0', fW]);
+      await videoToWebp(fIn, fW);
       try { await run('ffmpeg', ['-y', '-i', fIn, '-t', '15', '-vn', '-c:a', 'libopus', '-b:a', '64k', fA]); }
       catch { return sock.sendMessage(remoteJid, { text: '❌ Ese video no tiene audio.' }, { quoted: msg }); }
       const stBuf = await addExif(fs.readFileSync(fW), tmp);
@@ -70,6 +122,7 @@ async function handleStAudio(sock, msg, remoteJid, cache) {
         if (fs.statSync(fW).size > 95000) await run('ffmpeg', ['-y', '-i', fIn, '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000', '-vcodec', 'libwebp', '-lossless', '0', '-q:v', '35', fW]);
         buf = fs.readFileSync(fW);
       }
+      buf = await limitAnimWebp(buf, tmp);
       buf = await addExif(buf, tmp);
       pending.set(remoteJid, { buf, isAnimated: !!(stk && stk.isAnimated) });
       await sock.sendMessage(remoteJid, { text: '✅ Sticker guardado. Ahora responde a un *audio* o *nota de voz* con *!staudio*.' }, { quoted: msg });
