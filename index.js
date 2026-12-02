@@ -164,13 +164,25 @@ async function startBot() {
 
     sock.ev.on('creds.update', saveCreds);
 
+    let reconnecting = false;
     sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
         if (connection === 'close') {
-            const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-            if (shouldReconnect) startBot(); else if (IS_SUBBOT) { process.send?.({ type: 'loggedOut' }); process.exit(0); }
+            const code = lastDisconnect?.error?.output?.statusCode;
+            const shouldReconnect = code !== DisconnectReason.loggedOut;
+            console.log(`[${IS_SUBBOT ? 'SUBBOT:' + process.env.SUBBOT_PHONE : 'MAIN'}] Conexión cerrada (code=${code || 'unknown'}, reconnect=${shouldReconnect})`);
+            if (shouldReconnect) {
+                if (IS_SUBBOT) process.send?.({ type: 'reconnecting' });
+                if (!reconnecting) {
+                    reconnecting = true;
+                    setTimeout(() => startBot(), 4000);
+                }
+            } else if (IS_SUBBOT) {
+                process.send?.({ type: 'loggedOut' });
+                process.exit(0);
+            }
         } else if (connection === 'open') {
-        if (fs.existsSync('.restart_jid')) { const rj = fs.readFileSync('.restart_jid', 'utf8').trim(); fs.unlinkSync('.restart_jid'); if (rj) sock.sendMessage(rj, { text: 'Bot principal reiniciado ✅' }).catch(() => {}); }
-        if (IS_SUBBOT) process.send?.({ type: 'connected' }); else initSubbots(sock).catch(() => {});
+            if (fs.existsSync('.restart_jid')) { const rj = fs.readFileSync('.restart_jid', 'utf8').trim(); fs.unlinkSync('.restart_jid'); if (rj) sock.sendMessage(rj, { text: 'Bot principal reiniciado ✅' }).catch(() => {}); }
+            if (IS_SUBBOT) process.send?.({ type: 'connected' }); else initSubbots(sock).catch(() => {});
             console.log('\n[OK] Bot conectado con soporte de LIDs, Stickers con sonido y Audios en Canales.\n');
         }
     });

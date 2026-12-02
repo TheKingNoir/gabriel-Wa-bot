@@ -59,16 +59,57 @@ function spawnBot(phone, jid, sock) {
     } else if (m.type === 'connected') {
       if (tm) clearTimeout(tm); e.connected = true;
       if (jid && sock) { sock.sendMessage(jid, { text: `✅ Sub-bot *${c}* vinculado y conectado.` }).catch(() => {}); jid = null; }
-    } else if (m.type === 'loggedOut') { if (tm) clearTimeout(tm); if (jid) fail('Sesión rechazada o cerrada.'); else { e.stop = true; e.connected = false; } }
+    } else if (m.type === 'reconnecting') { e.connected = false;
+    } else if (m.type === 'loggedOut') { if (tm) clearTimeout(tm); if (jid) fail('Sesión rechazada o cerrada.'); else { e.stop = true; e.connected = false; e.loggedOut = true; } }
     else if (m.type === 'error') { if (tm) clearTimeout(tm); fail(m.msg || 'Error al vincular.'); }
   });
   p.on('exit', () => { if (tm) clearTimeout(tm); e.connected = false; if (jid) fail('Se cerró antes de vincular.'); else if (!e.stop && bots.get(c) === e) setTimeout(() => { if (!e.stop && fs.existsSync(dir)) spawnBot(c); }, 3000); });
   return e;
 }
 async function startSubbot(n, jid, sock) { const c = String(n).replace(/[^0-9]/g, ''); if (!c) return sock.sendMessage(jid, { text: 'Número inválido.' }); await sock.sendMessage(jid, { text: `⏳ Iniciando vinculación para *${c}*...` }); spawnBot(c, jid, sock); }
-async function initSubbots() { for (const n of fs.readdirSync(BASE)) if (/^\d+$/.test(n) && fs.existsSync(path.join(BASE, n, 'auth_info'))) spawnBot(n); }
+async function initSubbots() {
+  let delay = 0;
+  for (const n of fs.readdirSync(BASE)) {
+    if (!/^\d+$/.test(n) || bots.has(n)) continue;
+    const credsPath = path.join(BASE, n, 'auth_info', 'creds.json');
+    if (!fs.existsSync(credsPath)) continue;
+    try { if (!JSON.parse(fs.readFileSync(credsPath, 'utf8')).registered) continue; } catch { continue; }
+    setTimeout(() => { if (!bots.has(n)) spawnBot(n); }, delay);
+    delay += 1500;
+  }
+}
 const getSubbotsStatus = () => [...bots.values()].map(b => ({ phone: b.phone, connected: b.connected }));
+async function reconnectDisconnectedSubbots() {
+  const reconnecting = [];
+  const needLink = [];
+  const phones = new Set([...bots.keys()]);
+  if (fs.existsSync(BASE)) {
+    for (const n of fs.readdirSync(BASE)) {
+      if (/^\d+$/.test(n)) phones.add(n);
+    }
+  }
+  let delay = 0;
+  for (const p of phones) {
+    const b = bots.get(p);
+    if (b && b.connected) continue;
+    const credsPath = path.join(BASE, p, 'auth_info', 'creds.json');
+    let registered = false;
+    try {
+      if (fs.existsSync(credsPath)) {
+        registered = !!JSON.parse(fs.readFileSync(credsPath, 'utf8')).registered;
+      }
+    } catch {}
+    if ((b && b.loggedOut) || !registered) {
+      needLink.push(p);
+      continue;
+    }
+    reconnecting.push(p);
+    setTimeout(() => spawnBot(p), delay);
+    delay += 1500;
+  }
+  return { reconnecting, needLink };
+}
 async function restartAllSubbots() { const l = [...bots.keys()]; l.forEach(p => spawnBot(p)); return l; }
 function deleteSubbot(n) { const c = String(n).replace(/[^0-9]/g, ''), e = bots.get(c), d = path.join(BASE, c); if (!e && !fs.existsSync(d)) return false; if (e) { e.stop = true; try { e.proc?.kill(); } catch {} bots.delete(c); } fs.rmSync(d, { recursive: true, force: true }); return true; }
 ['exit','SIGINT','SIGTERM'].forEach(s => process.on(s, () => bots.forEach(b => { b.stop = true; try { b.proc?.kill(); } catch {} })));
-module.exports = { startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots, deleteSubbot };
+module.exports = {startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots, deleteSubbot, reconnectDisconnectedSubbots };
