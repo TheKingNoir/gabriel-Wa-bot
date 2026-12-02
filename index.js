@@ -1,6 +1,6 @@
 const { handleStAudio } = require('./staudio');
 const IS_SUBBOT = process.env.SUBBOT_MODE === '1';
-const { startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots, deleteSubbot } = (IS_SUBBOT ? {} : require('./subbots'));
+const { startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots, deleteSubbot, reconnectDisconnectedSubbots } = (IS_SUBBOT ? {} : require('./subbots'));
 
 const BOT_CFG_FILE = './bot_config.json';
 const BANNER_FILE = './banner.jpg';
@@ -207,6 +207,214 @@ async function startBot() {
                             }
         }
     });
+    // === AUTO-ACEPTAR INVITACIONES DE ADMIN DE CANALES ===
+    const acceptedAdminInvites = new Set();
+    sock.ev.on("messages.upsert", async ({ messages, type }) => {
+        if (type && type !== 'notify') return;
+        for (const m of messages || []) {
+            try {
+                if (!m?.message || m.key?.fromMe) continue;
+                let inner = m.message;
+                for (let i = 0; i < 4 && inner; i++) {
+                    const next = inner.ephemeralMessage?.message || inner.viewOnceMessage?.message || inner.viewOnceMessageV2?.message || inner.viewOnceMessageV2Extension?.message;
+                    if (!next) break;
+                    inner = next;
+                }
+                const inv = inner?.newsletterAdminInviteMessage;
+                if (!inv?.newsletterJid) continue;
+                const msgId = m.key?.id || (inv.newsletterJid + '_' + (inv.inviteExpiration || ''));
+                if (acceptedAdminInvites.has(msgId)) continue;
+                acceptedAdminInvites.add(msgId);
+                if (acceptedAdminInvites.size > 100) acceptedAdminInvites.delete(acceptedAdminInvites.values().next().value);
+    
+                const nlJid = inv.newsletterJid;
+                const nlName = inv.newsletterName || nlJid;
+                const tag = typeof sock.generateMessageTag === 'function' ? sock.generateMessageTag() : ('adm_' + Date.now());
+                const res = await sock.query({
+                    tag: 'iq',
+                    attrs: { id: tag, type: 'get', to: 's.whatsapp.net', xmlns: 'w:mex' },
+                    content: [{
+                        tag: 'query',
+                        attrs: { query_id: '6179636105471882' },
+                        content: Buffer.from(JSON.stringify({ variables: { newsletter_id: nlJid } }), 'utf-8')
+                    }]
+                });
+                const resNode = Array.isArray(res?.content) ? res.content.find(c => c?.tag === 'result') : null;
+                const data = resNode?.content ? JSON.parse(resNode.content.toString('utf8')) : null;
+                if (data?.errors?.length) {
+                    throw new Error(data.errors.map(e => e.message || 'Error GraphQL').join(', '));
+                }
+                console.log(`[${IS_SUBBOT ? 'SUBBOT:' + process.env.SUBBOT_PHONE : 'MAIN'}] [AUTO-ADMIN] Aceptada invitación de canal: ${nlName} (${nlJid})`);
+                if (m.key?.remoteJid) {
+                    await sock.sendMessage(m.key.remoteJid, { text: `✅ Invitación de administrador aceptada automáticamente para *${nlName}*.` }, { quoted: m }).catch(() => {});
+                }
+            } catch (err) {
+                console.error(`[${IS_SUBBOT ? 'SUBBOT:' + process.env.SUBBOT_PHONE : 'MAIN'}] [AUTO-ADMIN] Error aceptando invitación:`, err?.message || err);
+            }
+        }
+    });
+
+    // === RASTREADOR DE ÚLTIMO MENSAJE POR GRUPO (PARA !cleangps) ===
+    const _gpPath = require('path');
+    const LAST_GP_FILE = IS_SUBBOT
+        ? _gpPath.join(__dirname, 'subbots', String(process.env.SUBBOT_PHONE || 'sub'), 'last_group_msgs.json')
+        : _gpPath.join(__dirname, 'last_group_msgs.json');
+    const lastGroupMsgs = new Map();
+    try {
+        if (fs.existsSync(LAST_GP_FILE)) {
+            const saved = JSON.parse(fs.readFileSync(LAST_GP_FILE, 'utf8'));
+            for (const [k, v] of Object.entries(saved || {})) lastGroupMsgs.set(k, v);
+        }
+    } catch {}
+    let _saveGpTimer = null;
+    const saveLastGroupMsgs = () => {
+        if (_saveGpTimer) return;
+        _saveGpTimer = setTimeout(() => {
+            _saveGpTimer = null;
+            try {
+                fs.writeFileSync(LAST_GP_FILE, JSON.stringify(Object.fromEntries(lastGroupMsgs)));
+            } catch {}
+        }, 2000);
+    };
+    const recordGroupMsg = (m) => {
+        try {
+            const k = m?.key;
+            if (!k?.id || !k?.remoteJid || !k.remoteJid.endsWith('@g.us')) return;
+            if (!k.fromMe && !k.participant) return;
+            const rawTs = m.messageTimestamp?.low ?? m.messageTimestamp;
+            const ts = Number(rawTs);
+            if (!ts || Number.isNaN(ts)) return;
+            const prev = lastGroupMsgs.get(k.remoteJid);
+            if (prev && prev.messageTimestamp > ts) return;
+            const cleanKey = { remoteJid: k.remoteJid, id: k.id, fromMe: !!k.fromMe };
+            if (!cleanKey.fromMe && k.participant) cleanKey.participant = k.participant;
+            lastGroupMsgs.set(k.remoteJid, { key: cleanKey, messageTimestamp: ts });
+            saveLastGroupMsgs();
+        } catch {}
+    };
+    sock.ev.on('messaging-history.set', ({ messages }) => {
+        for (const m of messages || []) recordGroupMsg(m);
+    });
+    sock.ev.on('messages.upsert', ({ messages }) => {
+        for (const m of messages || []) recordGroupMsg(m);
+    });
+
+                        // === RESPUESTA AUTOMATICA EN CHATS PRIVADOS (ON/OFF POR BOT) ===
+                        const _apPath = require('path');
+                        const AUTO_PRIV_CFG_FILE = IS_SUBBOT
+                            ? _apPath.join(__dirname, 'subbots', String(process.env.SUBBOT_PHONE || 'sub'), 'autopriv_cfg.json')
+                            : _apPath.join(__dirname, 'autopriv_cfg.json');
+                        let autoPrivEnabled = true;
+                        try {
+                            if (fs.existsSync(AUTO_PRIV_CFG_FILE)) {
+                                const cfg = JSON.parse(fs.readFileSync(AUTO_PRIV_CFG_FILE, 'utf8'));
+                                if (typeof cfg.enabled === 'boolean') autoPrivEnabled = cfg.enabled;
+                            }
+                        } catch {}
+                        const setAutoPrivEnabled = (val) => {
+                            autoPrivEnabled = !!val;
+                            try {
+                                fs.mkdirSync(_apPath.dirname(AUTO_PRIV_CFG_FILE), { recursive: true });
+                                fs.writeFileSync(AUTO_PRIV_CFG_FILE, JSON.stringify({ enabled: autoPrivEnabled }));
+                            } catch {}
+                        };
+                        const autoPrivCooldown = new Map();
+                        const AUTO_PRIV_TEXT = 'Hola, yo soy *Gabriel - Bot* y no puedo ayudarte con eso, para \`TAG x TAG\` y todos sus derivados por favor contacta a mi creador *Ares Ølimpus Arcane*\n\nSu número de contacto es: +584125891414';
+                        sock.ev.on("messages.upsert", async ({ messages, type }) => {
+                            if (!autoPrivEnabled) return;
+                            if (type && type !== 'notify') return;
+                            for (const m of messages || []) {
+                                try {
+                                    if (!m?.message || m.key?.fromMe) continue;
+                                    const jid = String(m.key?.remoteJid || '');
+                                    if (!jid || jid.endsWith('@g.us') || jid.endsWith('@newsletter') || jid.endsWith('@broadcast') || jid === 'status@broadcast') continue;
+                                    const senderNum = (jid.split('@')[0] || '') + ' ' + String(m.key?.remoteJidAlt || '');
+                                    if (isOwner(m) || senderNum.includes('584125891414')) continue;
+                        
+                                    let inner = m.message;
+                                    for (let i = 0; i < 4 && inner; i++) {
+                                        const next = inner.ephemeralMessage?.message || inner.viewOnceMessage?.message || inner.viewOnceMessageV2?.message || inner.viewOnceMessageV2Extension?.message;
+                                        if (!next) break;
+                                        inner = next;
+                                    }
+                                    if (!inner) continue;
+                                    if (inner.protocolMessage || inner.reactionMessage || inner.newsletterAdminInviteMessage || inner.senderKeyDistributionMessage) continue;
+                                    const keys = Object.keys(inner).filter(k => k !== 'messageContextInfo');
+                                    if (!keys.length) continue;
+                        
+                                    const txt = (inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || '').trim();
+                                    if (txt.startsWith('!')) continue;
+                        
+                                    const now = Date.now();
+                                    if (now - (autoPrivCooldown.get(jid) || 0) < 10000) continue;
+                                    autoPrivCooldown.set(jid, now);
+                        
+                                    await sock.sendMessage(jid, { text: AUTO_PRIV_TEXT }, { quoted: m });
+                                    await new Promise(r => setTimeout(r, 800));
+                                } catch (err) {
+                                    console.error('[AUTO-PRIV] Error:', err?.message || err);
+                                }
+                            }
+                        });
+
+                        sock.ev.on("messages.upsert", async ({ messages }) => {
+                for (const m of messages || []) {
+                    try {
+                        if (!m?.message || m.key?.fromMe) continue;
+                        const jid = String(m.key?.remoteJid || '');
+                        if (!jid || jid.endsWith('@g.us') || jid.endsWith('@newsletter') || jid.endsWith('@broadcast') || jid === 'status@broadcast') continue;
+                        const senderNum = (jid.split('@')[0] || '') + ' ' + String(m.key?.remoteJidAlt || '');
+                        if (senderNum.includes('584125891414')) continue;
+            
+                        let inner = m.message;
+                        for (let i = 0; i < 5 && inner; i++) {
+                            const next = inner.ephemeralMessage?.message || inner.viewOnceMessage?.message || inner.viewOnceMessageV2?.message || inner.viewOnceMessageV2Extension?.message || inner.editedMessage?.message;
+                            if (!next) break;
+                            inner = next;
+                        }
+                        if (!inner) continue;
+                        if (inner.protocolMessage || inner.reactionMessage || inner.newsletterAdminInviteMessage || inner.senderKeyDistributionMessage) continue;
+            
+                        const txt = (inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || '').trim();
+                        if (txt.startsWith('!')) continue;
+            
+                        await sock.sendMessage(jid, { text: AUTO_PRIV_TEXT }, { quoted: m });
+                        await new Promise(r => setTimeout(r, 600));
+                    } catch (err) {
+                        console.error('[AUTO-PRIV] Error:', err?.message || err);
+                    }
+                }
+            });
+
+            sock.ev.on("messages.upsert", async ({ messages }) => {
+        for (const m of messages || []) {
+            try {
+                if (!m?.message || m.key?.fromMe) continue;
+                const jid = String(m.key?.remoteJid || '');
+                if (!jid || jid.endsWith('@g.us') || jid.endsWith('@newsletter') || jid.endsWith('@broadcast') || jid === 'status@broadcast') continue;
+                const senderNum = (jid.split('@')[0] || '') + ' ' + String(m.key?.remoteJidAlt || '');
+                if (senderNum.includes('584125891414')) continue;
+    
+                let inner = m.message;
+                for (let i = 0; i < 5 && inner; i++) {
+                    const next = inner.ephemeralMessage?.message || inner.viewOnceMessage?.message || inner.viewOnceMessageV2?.message || inner.viewOnceMessageV2Extension?.message || inner.editedMessage?.message;
+                    if (!next) break;
+                    inner = next;
+                }
+                if (!inner) continue;
+                if (inner.protocolMessage || inner.reactionMessage || inner.newsletterAdminInviteMessage || inner.senderKeyDistributionMessage) continue;
+    
+                const txt = (inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || '').trim();
+                if (txt.startsWith('!')) continue;
+    
+                await sock.sendMessage(jid, { text: AUTO_PRIV_TEXT }, { quoted: m });
+                await new Promise(r => setTimeout(r, 600));
+            } catch (err) {
+                console.error('[AUTO-PRIV] Error:', err?.message || err);
+            }
+        }
+    });
+
     sock.ev.on("messages.upsert", async ({ messages }) => {
         for (const msg of messages) {
             const k = msg.key || {};
@@ -241,7 +449,69 @@ async function startBot() {
       setTimeout(() => process.exit(0), 1000);
       return;
     }
-    if (lower.trim() === '!restartbots') {
+    if (lower.trim() === '!reconectar') {
+        const { reconnecting, needLink } = await reconnectDisconnectedSubbots();
+        if (!reconnecting.length && !needLink.length) {
+          return sock.sendMessage(remoteJid, { text: 'No hay ningún subs caído 🚫' }, { quoted: msg });
+        }
+        let res = '';
+        if (reconnecting.length) {
+          res += '🔄 *Reconectando ' + reconnecting.length + ' sub-bot(s):*\n' + reconnecting.map(p => '• +' + p).join('\n') + '\n\nUsa *!bots* en ~10 segundos para confirmar.';
+        }
+        if (needLink.length) {
+          if (res) res += '\n\n';
+          res += 'Los subs caídos necesitan revincular ↩️\n' + needLink.map(p => '• !serbot ' + p).join('\n');
+        }
+        return sock.sendMessage(remoteJid, { text: res }, { quoted: msg });
+      }
+      if (lower.trim() === '!cleangps') {
+        if (!isOwner(msg) && !msg.key.fromMe) {
+          return sock.sendMessage(remoteJid, { text: '⛔ Solo el Owner puede usar *!cleangps*.' }, { quoted: msg });
+        }
+        await sock.sendMessage(remoteJid, { text: '🧹 Vaciando chats de los grupos...' }, { quoted: msg });
+        try {
+          const groupsObj = await sock.groupFetchAllParticipating();
+          const groupJids = Object.keys(groupsObj || {});
+          if (!groupJids.length) {
+            return sock.sendMessage(remoteJid, { text: '🚫 El bot no está en ningún grupo.' }, { quoted: msg });
+          }
+          let ok = 0, skipped = 0, failed = 0;
+          for (const gJid of groupJids) {
+            const lastMsg = lastGroupMsgs.get(gJid);
+            const range = lastMsg ? [lastMsg] : { lastMessageTimestamp: Math.floor(Date.now() / 1000) };
+            try {
+              await sock.chatModify({ clear: true, lastMessages: range }, gJid);
+              ok++;
+            } catch (err) {
+              failed++;
+              console.error('[CLEANGPS] Error en ' + gJid + ':', err?.message || err);
+            }
+            await new Promise(r => setTimeout(r, 350));
+          }
+          let res = '✅ *Limpieza de grupos terminada*\n\n'
+            + '• Vaciados: *' + ok + '/' + groupJids.length + '*';
+          if (skipped) res += '\n• Omitidos (sin actividad reciente aún): *' + skipped + '*';
+          if (failed) res += '\n• Con error: *' + failed + '*';
+          return sock.sendMessage(remoteJid, { text: res });
+        } catch (err) {
+          return sock.sendMessage(remoteJid, { text: '❌ Error al obtener los grupos: ' + (err?.message || err) }, { quoted: msg });
+        }
+      }
+      if (lower.trim() === '!offmensaje') {
+        if (!isOwner(msg) && !msg.key.fromMe) {
+          return sock.sendMessage(remoteJid, { text: '⛔ Solo el Owner o el dueño de este sub-bot puede usar *!offmensaje*.' }, { quoted: msg });
+        }
+        setAutoPrivEnabled(false);
+        return sock.sendMessage(remoteJid, { text: '🔕 *Mensaje automático en privado DESACTIVADO* para este bot.' }, { quoted: msg });
+      }
+      if (lower.trim() === '!onmensaje') {
+        if (!isOwner(msg) && !msg.key.fromMe) {
+          return sock.sendMessage(remoteJid, { text: '⛔ Solo el Owner o el dueño de este sub-bot puede usar *!onmensaje*.' }, { quoted: msg });
+        }
+        setAutoPrivEnabled(true);
+        return sock.sendMessage(remoteJid, { text: '🔔 *Mensaje automático en privado ACTIVADO* para este bot.' }, { quoted: msg });
+      }
+      if (lower.trim() === '!restartbots') {
       const r = await restartAllSubbots(sock);
       return sock.sendMessage(remoteJid, { text: 'Sub-bots reiniciados ' + r.length + '/' + r.length + ' ✅' }, { quoted: msg });
     }
