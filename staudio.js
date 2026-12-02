@@ -26,20 +26,23 @@ const MAX_ST_BYTES = 450000;
 
 async function videoToWebp(fIn, fW) {
   const presets = [
-    ['6', '12', '40', '512'],
-    ['6', '10', '28', '512'],
-    ['5', '8',  '18', '512'],
-    ['4', '8',  '12', '384'],
-    ['3', '6',  '8',  '320'],
-    ['2', '5',  '5',  '256']
+    ['6', '12', '38', '512'],
+    ['6', '10', '25', '512'],
+    ['6', '8',  '16', '384'],
+    ['5', '8',  '14', '384'],
+    ['4', '8',  '12', '320'],
+    ['3', '6',  '10', '256']
   ];
+  let usedT = '6';
   for (const [t, fps, q, sz] of presets) {
+    usedT = t;
     const vf = sz === '512'
-      ? `scale=512:512:force_original_aspect_ratio=decrease,fps=${fps},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
-      : `scale=${sz}:${sz}:force_original_aspect_ratio=decrease,fps=${fps},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
-    await run('ffmpeg', ['-y', '-i', fIn, '-t', t, '-vf', vf, '-vcodec', 'libwebp', '-lossless', '0', '-q:v', q, '-compression_level', '6', '-loop', '0', '-an', '-vsync', '0', fW]);
+      ? `scale=512:512:force_original_aspect_ratio=increase,crop=512:512,fps=${fps},setpts=PTS-STARTPTS`
+      : `scale=${sz}:${sz}:force_original_aspect_ratio=increase,crop=${sz}:${sz},scale=512:512,fps=${fps},setpts=PTS-STARTPTS`;
+    await run('ffmpeg', ['-y', '-i', fIn, '-t', t, '-vf', vf, '-vsync', '1', '-vcodec', 'libwebp', '-lossless', '0', '-q:v', q, '-compression_level', '6', '-loop', '0', '-an', fW]);
     if (fs.existsSync(fW) && fs.statSync(fW).size <= MAX_ST_BYTES) break;
   }
+  return usedT;
 }
 
 async function limitAnimWebp(buf, tmp) {
@@ -102,11 +105,11 @@ async function handleStAudio(sock, msg, remoteJid, cache) {
     const fIn = tmp('mp4'), fW = tmp('webp'), fA = tmp('ogg');
     try {
       fs.writeFileSync(fIn, await dl('videoMessage', vid, !m.videoMessage));
-      await videoToWebp(fIn, fW);
-      try { await run('ffmpeg', ['-y', '-i', fIn, '-t', '15', '-vn', '-c:a', 'libopus', '-b:a', '64k', fA]); }
+      const usedT = await videoToWebp(fIn, fW);
+      try { await run('ffmpeg', ['-y', '-i', fIn, '-t', usedT, '-vn', '-af', 'aresample=async=1:first_pts=0', '-c:a', 'libopus', '-b:a', '64k', fA]); }
       catch { return sock.sendMessage(remoteJid, { text: '❌ Ese video no tiene audio.' }, { quoted: msg }); }
       const stBuf = await addExif(fs.readFileSync(fW), tmp);
-      await sendAudioSticker(sock, remoteJid, stBuf, fs.readFileSync(fA), true, Math.min(vid.seconds || 6, 15), cache);
+      await sendAudioSticker(sock, remoteJid, stBuf, fs.readFileSync(fA), true, Math.min(vid.seconds || Number(usedT), Number(usedT)), cache);
     } catch { await sock.sendMessage(remoteJid, { text: '❌ Error al convertir el video.' }, { quoted: msg }); }
     finally { clean(fIn, fW, fA); }
     return;
