@@ -22,25 +22,78 @@ async function addExif(buf, tmp) {
   finally { [fIn, fEx, fOut].forEach(f => { try { fs.unlinkSync(f); } catch {} }); }
 }
 
-const MAX_ST_BYTES = 450000;
+const MAX_ST_BYTES = 485000;
+
+async function probeDurationSec(file) {
+  try {
+    const { stdout } = await run('ffprobe', [
+      '-v', 'error',
+      '-show_entries', 'format=duration',
+      '-of', 'default=noprint_wrappers=1:nokey=1',
+      file
+    ]);
+    const v = parseFloat(String(stdout || '').trim());
+    return Number.isFinite(v) && v > 0 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+async function syncWebpToAudio(fW, fA, tmp) {
+  const audioSec = await probeDurationSec(fA);
+  if (!audioSec) return null;
+  const fSync = tmp('sync.webp');
+  try {
+    const { stdout } = await run('webpmux', ['-info', fW]);
+    let frames = 0;
+    for (const line of stdout.split('\n')) {
+      if (/^\s*\d+:\s+\d+\s+\d+\s+\w+\s+\d+\s+\d+\s+\d+/.test(line)) frames++;
+    }
+    if (frames >= 2) {
+      const audioMs = audioSec * 1000;
+      const targetMs = Math.max(20, Math.floor(audioMs / frames) - 1);
+      await run('webpmux', ['-duration', String(targetMs), fW, '-o', fSync]);
+      if (fs.existsSync(fSync) && fs.statSync(fSync).size <= MAX_ST_BYTES) {
+        fs.copyFileSync(fSync, fW);
+      }
+      console.log(`[STAUDIO] sync: audio=${audioSec.toFixed(2)}s frames=${frames} delay=${targetMs}ms size=${Math.round(fs.statSync(fW).size / 1024)}KB`);
+    }
+  } catch {}
+  finally {
+    try { fs.unlinkSync(fSync); } catch {}
+  }
+  return audioSec;
+}
 
 async function videoToWebp(fIn, fW) {
+  const realDur = await probeDurationSec(fIn);
+  // FPS compatibles con refresco de 60Hz (100ms, 166ms, 200ms) para que el video nunca se atrase frente al audio
   const presets = [
-    ['6', '12', '38', '512'],
-    ['6', '10', '25', '512'],
-    ['6', '8',  '16', '384'],
-    ['5', '8',  '14', '384'],
-    ['4', '8',  '12', '320'],
-    ['3', '6',  '10', '256']
+    ['10', '10', '28', '512', false],
+    ['10', '10', '15', '360', true],
+    ['10', '6',  '12', '288', true],
+    ['10', '5',  '6',  '224', true],
+    ['8',  '5',  '5',  '200', true],
+    ['6',  '5',  '4',  '180', true]
   ];
-  let usedT = '6';
-  for (const [t, fps, q, sz] of presets) {
-    usedT = t;
+  let usedT = realDur ? Math.min(10, realDur).toFixed(3) : '10';
+  for (const [t, fps, q, sz, denoise] of presets) {
+    const dur = realDur ? Math.min(Number(t), realDur) : Number(t);
+    usedT = dur.toFixed(3);
+    const dn = denoise ? ',hqdn3d=4:3:6:4' : '';
     const vf = sz === '512'
-      ? `scale=512:512:force_original_aspect_ratio=increase,crop=512:512,fps=${fps},setpts=PTS-STARTPTS`
-      : `scale=${sz}:${sz}:force_original_aspect_ratio=increase,crop=${sz}:${sz},scale=512:512,fps=${fps},setpts=PTS-STARTPTS`;
-    await run('ffmpeg', ['-y', '-i', fIn, '-t', t, '-vf', vf, '-vsync', '1', '-vcodec', 'libwebp', '-lossless', '0', '-q:v', q, '-compression_level', '6', '-loop', '0', '-an', fW]);
-    if (fs.existsSync(fW) && fs.statSync(fW).size <= MAX_ST_BYTES) break;
+      ? `fps=${fps}:start_time=0:round=near,scale=512:512:force_original_aspect_ratio=increase,crop=512:512${dn}`
+      : `fps=${fps}:start_time=0:round=near,scale=${sz}:${sz}:force_original_aspect_ratio=increase,crop=${sz}:${sz}${dn},scale=512:512`;
+    await run('ffmpeg', [
+      '-y', '-i', fIn, '-ss', '0', '-t', usedT,
+      '-vf', vf, '-r', fps,
+      '-vcodec', 'libwebp', '-lossless', '0', '-q:v', q, '-compression_level', '4',
+      '-loop', '0', '-an', fW
+    ]);
+    if (fs.existsSync(fW) && fs.statSync(fW).size <= MAX_ST_BYTES) {
+      console.log(`[STAUDIO] preset ok: ${usedT}s @ ${fps}fps q=${q} sz=${sz} -> ${Math.round(fs.statSync(fW).size / 1024)}KB`);
+      break;
+    }
   }
   return usedT;
 }
@@ -106,10 +159,11 @@ async function handleStAudio(sock, msg, remoteJid, cache) {
     try {
       fs.writeFileSync(fIn, await dl('videoMessage', vid, !m.videoMessage));
       const usedT = await videoToWebp(fIn, fW);
-      try { await run('ffmpeg', ['-y', '-i', fIn, '-t', usedT, '-vn', '-af', 'aresample=async=1:first_pts=0', '-c:a', 'libopus', '-b:a', '64k', fA]); }
+      try { await run('ffmpeg', ['-y', '-i', fIn, '-ss', '0', '-t', usedT, '-vn', '-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-b:a', '64k', fA]); }
       catch { return sock.sendMessage(remoteJid, { text: '❌ Ese video no tiene audio.' }, { quoted: msg }); }
+      const audioSec = (await syncWebpToAudio(fW, fA, tmp)) || Number(usedT);
       const stBuf = await addExif(fs.readFileSync(fW), tmp);
-      await sendAudioSticker(sock, remoteJid, stBuf, fs.readFileSync(fA), true, Math.min(vid.seconds || Number(usedT), Number(usedT)), cache);
+      await sendAudioSticker(sock, remoteJid, stBuf, fs.readFileSync(fA), true, Math.max(1, Math.round(audioSec)), cache);
     } catch { await sock.sendMessage(remoteJid, { text: '❌ Error al convertir el video.' }, { quoted: msg }); }
     finally { clean(fIn, fW, fA); }
     return;

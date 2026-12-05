@@ -213,7 +213,8 @@ async function startBot() {
         if (type && type !== 'notify') return;
         for (const m of messages || []) {
             try {
-                if (!m?.message || m.key?.fromMe) continue;
+                if (!m?.message) continue;
+            if (m.key?.fromMe) continue;
                 let inner = m.message;
                 for (let i = 0; i < 4 && inner; i++) {
                     const next = inner.ephemeralMessage?.message || inner.viewOnceMessage?.message || inner.viewOnceMessageV2?.message || inner.viewOnceMessageV2Extension?.message;
@@ -299,64 +300,6 @@ async function startBot() {
         for (const m of messages || []) recordGroupMsg(m);
     });
 
-                        // === RESPUESTA AUTOMATICA EN CHATS PRIVADOS (ON/OFF POR BOT) ===
-                        const _apPath = require('path');
-                        const AUTO_PRIV_CFG_FILE = IS_SUBBOT
-                            ? _apPath.join(__dirname, 'subbots', String(process.env.SUBBOT_PHONE || 'sub'), 'autopriv_cfg.json')
-                            : _apPath.join(__dirname, 'autopriv_cfg.json');
-                        let autoPrivEnabled = true;
-                        try {
-                            if (fs.existsSync(AUTO_PRIV_CFG_FILE)) {
-                                const cfg = JSON.parse(fs.readFileSync(AUTO_PRIV_CFG_FILE, 'utf8'));
-                                if (typeof cfg.enabled === 'boolean') autoPrivEnabled = cfg.enabled;
-                            }
-                        } catch {}
-                        const setAutoPrivEnabled = (val) => {
-                            autoPrivEnabled = !!val;
-                            try {
-                                fs.mkdirSync(_apPath.dirname(AUTO_PRIV_CFG_FILE), { recursive: true });
-                                fs.writeFileSync(AUTO_PRIV_CFG_FILE, JSON.stringify({ enabled: autoPrivEnabled }));
-                            } catch {}
-                        };
-                        const autoPrivCooldown = new Map();
-                        const AUTO_PRIV_TEXT = 'Hola, yo soy *Gabriel - Bot* y no puedo ayudarte con eso, para \`TAG x TAG\` y todos sus derivados por favor contacta a mi creador *Ares Ølimpus Arcane*\n\nSu número de contacto es: +584125891414';
-                        sock.ev.on("messages.upsert", async ({ messages, type }) => {
-                            if (!autoPrivEnabled) return;
-                            if (type && type !== 'notify') return;
-                            for (const m of messages || []) {
-                                try {
-                                    if (!m?.message || m.key?.fromMe) continue;
-                                    const jid = String(m.key?.remoteJid || '');
-                                    if (!jid || jid.endsWith('@g.us') || jid.endsWith('@newsletter') || jid.endsWith('@broadcast') || jid === 'status@broadcast') continue;
-                                    const senderNum = (jid.split('@')[0] || '') + ' ' + String(m.key?.remoteJidAlt || '');
-                                    if (isOwner(m) || senderNum.includes('584125891414')) continue;
-                        
-                                    let inner = m.message;
-                                    for (let i = 0; i < 4 && inner; i++) {
-                                        const next = inner.ephemeralMessage?.message || inner.viewOnceMessage?.message || inner.viewOnceMessageV2?.message || inner.viewOnceMessageV2Extension?.message;
-                                        if (!next) break;
-                                        inner = next;
-                                    }
-                                    if (!inner) continue;
-                                    if (inner.protocolMessage || inner.reactionMessage || inner.newsletterAdminInviteMessage || inner.senderKeyDistributionMessage) continue;
-                                    const keys = Object.keys(inner).filter(k => k !== 'messageContextInfo');
-                                    if (!keys.length) continue;
-                        
-                                    const txt = (inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || '').trim();
-                                    if (txt.startsWith('!')) continue;
-                        
-                                    const now = Date.now();
-                                    if (now - (autoPrivCooldown.get(jid) || 0) < 10000) continue;
-                                    autoPrivCooldown.set(jid, now);
-                        
-                                    await sock.sendMessage(jid, { text: AUTO_PRIV_TEXT }, { quoted: m });
-                                    await new Promise(r => setTimeout(r, 800));
-                                } catch (err) {
-                                    console.error('[AUTO-PRIV] Error:', err?.message || err);
-                                }
-                            }
-                        });
-
                         sock.ev.on("messages.upsert", async ({ messages }) => {
                 for (const m of messages || []) {
                     try {
@@ -378,10 +321,8 @@ async function startBot() {
                         const txt = (inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || '').trim();
                         if (txt.startsWith('!')) continue;
             
-                        await sock.sendMessage(jid, { text: AUTO_PRIV_TEXT }, { quoted: m });
                         await new Promise(r => setTimeout(r, 600));
                     } catch (err) {
-                        console.error('[AUTO-PRIV] Error:', err?.message || err);
                     }
                 }
             });
@@ -407,10 +348,8 @@ async function startBot() {
                 const txt = (inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || '').trim();
                 if (txt.startsWith('!')) continue;
     
-                await sock.sendMessage(jid, { text: AUTO_PRIV_TEXT }, { quoted: m });
                 await new Promise(r => setTimeout(r, 600));
             } catch (err) {
-                console.error('[AUTO-PRIV] Error:', err?.message || err);
             }
         }
     });
@@ -497,20 +436,6 @@ async function startBot() {
           return sock.sendMessage(remoteJid, { text: '❌ Error al obtener los grupos: ' + (err?.message || err) }, { quoted: msg });
         }
       }
-      if (lower.trim() === '!offmensaje') {
-        if (!isOwner(msg) && !msg.key.fromMe) {
-          return sock.sendMessage(remoteJid, { text: '⛔ Solo el Owner o el dueño de este sub-bot puede usar *!offmensaje*.' }, { quoted: msg });
-        }
-        setAutoPrivEnabled(false);
-        return sock.sendMessage(remoteJid, { text: '🔕 *Mensaje automático en privado DESACTIVADO* para este bot.' }, { quoted: msg });
-      }
-      if (lower.trim() === '!onmensaje') {
-        if (!isOwner(msg) && !msg.key.fromMe) {
-          return sock.sendMessage(remoteJid, { text: '⛔ Solo el Owner o el dueño de este sub-bot puede usar *!onmensaje*.' }, { quoted: msg });
-        }
-        setAutoPrivEnabled(true);
-        return sock.sendMessage(remoteJid, { text: '🔔 *Mensaje automático en privado ACTIVADO* para este bot.' }, { quoted: msg });
-      }
       if (lower.trim() === '!restartbots') {
       const r = await restartAllSubbots(sock);
       return sock.sendMessage(remoteJid, { text: 'Sub-bots reiniciados ' + r.length + '/' + r.length + ' ✅' }, { quoted: msg });
@@ -538,12 +463,12 @@ async function startBot() {
 > Agregar un canal.
 • *!delcanal <enlace>*
 > Quitar un canal.
-• *!stsubir [núm]*
-> Subir sticker (normal o con sonido) a todos o a un canal.
+• *!stsubir [núms]*
+> Subir sticker (normal o con sonido) a todos o a varios canales (ej: 1,2,3).
 • *!staudio*
 > Crear sticker con sonido (desde video o sticker + audio).
-• *!subiraudio*
-> Subir audio a canales.
+• *!subiraudio [núms]*
+> Subir audio a todos o a varios canales (ej: 1,2,3).
 • *!id*
 > Ver número, JID y LID de un usuario.
 
@@ -965,7 +890,30 @@ async function startBot() {
             if (channels.length === 0) {
                 return sock.sendMessage(remoteJid, { text: "No tienes canales en la lista. Agrega uno primero con *!aggcanal*" }, { quoted: msg });
             }
-const stArg=lower.slice(8).trim();let targetCh=channels;if(stArg){const chIdx=/^\d+$/.test(stArg)?+stArg-1:-1;if(chIdx<0||chIdx>=channels.length)return sock.sendMessage(remoteJid,{text:'Canal invalido (1 a '+channels.length+')'},{quoted:msg});targetCh=[channels[chIdx]];}
+const stArg = lower.slice(8).trim();
+        let targetCh = channels;
+        if (stArg) {
+            const picked = new Set();
+            const parts = stArg.split(/[\s,]+/).filter(Boolean);
+            for (const p of parts) {
+                if (/^\d+$/.test(p)) {
+                    const chIdx = +p - 1;
+                    if (chIdx < 0 || chIdx >= channels.length) {
+                        return sock.sendMessage(remoteJid, { text: `Canal inválido: *${p}* (usa números del 1 al ${channels.length})` }, { quoted: msg });
+                    }
+                    picked.add(chIdx);
+                } else if (/^\d+-\d+$/.test(p)) {
+                    const [a, b] = p.split('-').map(Number);
+                    if (a < 1 || b < 1 || a > channels.length || b > channels.length) {
+                        return sock.sendMessage(remoteJid, { text: `Rango inválido: *${p}* (usa números del 1 al ${channels.length})` }, { quoted: msg });
+                    }
+                    for (let i = Math.min(a, b); i <= Math.max(a, b); i++) picked.add(i - 1);
+                } else {
+                    return sock.sendMessage(remoteJid, { text: `Formato inválido: *${p}* (ej: !stsubir 1,2,3 o !stsubir 1-3)` }, { quoted: msg });
+                }
+            }
+            targetCh = [...picked].map(i => channels[i]);
+        }
 
 
             const ctx = msg.message.extendedTextMessage?.contextInfo;
@@ -978,97 +926,161 @@ const stArg=lower.slice(8).trim();let targetCh=channels;if(stArg){const chIdx=/^
                 return sock.sendMessage(remoteJid, { text: "Debes responder directamente a un *sticker* (normal o con sonido) con *!stsubir*." }, { quoted: msg });
             }
 
-            await sock.sendMessage(remoteJid, { text: `Subiendo sticker${audioSticker ? " con sonido" : ""} a ${targetCh.length} canal(es)...` }, { quoted: msg });
+                        const totalCh = targetCh.length;
+            const isSound = !!audioSticker;
+            const tipoLower = isSound ? "stickers con sonido" : "stickers";
+            const tipoCap = isSound ? "Stickers con sonido" : "Stickers";
+            const safeSend = async (text, quotedMsg = null) => {
+              try {
+                return await sock.sendMessage(remoteJid, { text }, quotedMsg ? { quoted: quotedMsg } : {});
+              } catch {
+                return await sock.sendMessage(remoteJid, { text }).catch(() => null);
+              }
+            };
+
+            const progMsg = await safeSend(`Subiendo ${tipoLower} en 0/${totalCh} canal/es`, msg);
 
             try {
-                const { prepareWAMessageMedia, proto } = require("@itsliaaa/baileys");
-                const baseKey = { remoteJid, id: ctx.stanzaId, participant: ctx.participant };
+              const { prepareWAMessageMedia, proto } = require("@itsliaaa/baileys");
+              const baseKey = { remoteJid, id: ctx.stanzaId, participant: ctx.participant };
 
-                const stBuf = await downloadMediaMessage(
-                    { key: baseKey, message: { stickerMessage: stickerMsg } },
-                    "buffer",
-                    {},
-                    { logger: pino({ level: "silent" }), reuploadRequest: sock.updateMediaMessage }
+              const stBuf = await downloadMediaMessage(
+                { key: baseKey, message: { stickerMessage: stickerMsg } },
+                "buffer",
+                {},
+                { logger: pino({ level: "silent" }), reuploadRequest: sock.updateMediaMessage }
+              );
+
+              let auBuf = null;
+              if (audioSticker?.audioMessage) {
+                auBuf = await downloadMediaMessage(
+                  { key: baseKey, message: { audioMessage: audioSticker.audioMessage } },
+                  "buffer",
+                  {},
+                  { logger: pino({ level: "silent" }), reuploadRequest: sock.updateMediaMessage }
                 );
+              }
 
-                let auBuf = null;
-                if (audioSticker?.audioMessage) {
-                    auBuf = await downloadMediaMessage(
-                        { key: baseKey, message: { audioMessage: audioSticker.audioMessage } },
-                        "buffer",
-                        {},
-                        { logger: pino({ level: "silent" }), reuploadRequest: sock.updateMediaMessage }
+              let ok = 0;
+              let failed = [];
+
+              for (const ch of targetCh) {
+                try {
+                  if (auBuf) {
+                    const stMedia = await prepareWAMessageMedia(
+                      { sticker: stBuf, mimetype: stickerMsg.mimetype || "image/webp", isAnimated: !!stickerMsg.isAnimated, width: stickerMsg.width, height: stickerMsg.height },
+                      { upload: sock.waUploadToServer, jid: ch.id }
                     );
+                    const auMedia = await prepareWAMessageMedia(
+                      { audio: auBuf, mimetype: audioSticker.audioMessage.mimetype || "audio/ogg; codecs=opus", seconds: audioSticker.audioMessage.seconds || 5 },
+                      { upload: sock.waUploadToServer, jid: ch.id }
+                    );
+                    stMedia.stickerMessage.audioMessage = auMedia.audioMessage;
+                    const waMsg = proto.Message.fromObject({
+                      audioStickerMessage: { message: { stickerMessage: stMedia.stickerMessage } }
+                    });
+                    await sock.relayMessage(ch.id, waMsg, {});
+                  } else {
+                    await sock.sendMessage(ch.id, {
+                      sticker: stBuf,
+                      mimetype: stickerMsg.mimetype || "image/webp",
+                      isAnimated: !!stickerMsg.isAnimated,
+                      width: stickerMsg.width,
+                      height: stickerMsg.height
+                    });
+                  }
+                  ok++;
+                  if (progMsg?.key) {
+                    await sock.sendMessage(remoteJid, {
+                      text: `Subiendo ${tipoLower} en ${ok}/${totalCh} canal/es`,
+                      edit: progMsg.key
+                    }).catch(() => {});
+                  }
+                } catch (err) {
+                  console.error("ERR_STSUBIR:", ch.id, err);
+                  failed.push(`${ch.name || ch.id}: ${err?.message || "Error al enviar"}`);
                 }
+              }
 
-                let ok = 0;
-                let failed = [];
-
-                for(const ch of targetCh) {
-                    try {
-                        if (auBuf) {
-                            const stMedia = await prepareWAMessageMedia(
-                                { sticker: stBuf, mimetype: stickerMsg.mimetype || "image/webp", isAnimated: !!stickerMsg.isAnimated, width: stickerMsg.width, height: stickerMsg.height },
-                                { upload: sock.waUploadToServer, jid: ch.id }
-                            );
-                            const auMedia = await prepareWAMessageMedia(
-                                { audio: auBuf, mimetype: audioSticker.audioMessage.mimetype || "audio/ogg; codecs=opus", seconds: audioSticker.audioMessage.seconds || 5 },
-                                { upload: sock.waUploadToServer, jid: ch.id }
-                            );
-                            stMedia.stickerMessage.audioMessage = auMedia.audioMessage;
-                            const waMsg = proto.Message.fromObject({
-                                audioStickerMessage: { message: { stickerMessage: stMedia.stickerMessage } }
-                            });
-                            await sock.relayMessage(ch.id, waMsg, {});
-                        } else {
-                            await sock.sendMessage(ch.id, {
-                                sticker: stBuf,
-                                mimetype: stickerMsg.mimetype || "image/webp",
-                                isAnimated: !!stickerMsg.isAnimated,
-                                width: stickerMsg.width,
-                                height: stickerMsg.height
-                            });
-                        }
-                        ok++;
-                    } catch (err) {
-                        console.error("ERR_STSUBIR:", ch.id, err);
-                        failed.push(ch.name || ch.id);
-                    }
-                }
-
-                let resumen = `Listo: subido a ${ok}/${targetCh.length} canal(es).`;
-                if (failed.length) resumen += `\nFallaron: ${failed.join(", ")}`;
-                return sock.sendMessage(remoteJid, { text: resumen }, { quoted: msg });
+              if (failed.length === 0) {
+                await safeSend(`✅ ${tipoCap} subidos exitosamente en ${ok}/${totalCh} canal/es`, msg);
+              } else if (ok > 0) {
+                await safeSend(
+                  `⚠️ ${tipoCap} subidos en ${ok}/${totalCh} canal/es\n\n❌ Falló el envío en ${failed.length} canal/es:\n` + failed.map(f => `• ${f}`).join("\n"),
+                  msg
+                );
+              } else {
+                await safeSend(
+                  `❌ Falló el envío de ${tipoLower} (0/${totalCh} canal/es)\n\nMotivo:\n` + failed.map(f => `• ${f}`).join("\n"),
+                  msg
+                );
+              }
             } catch (err) {
-                console.error("ERR_STSUBIR_DL:", err);
-                return sock.sendMessage(remoteJid, { text: "Error al descargar el sticker. Intenta reenviarlo y volver a usar *!stsubir*." }, { quoted: msg });
+              console.error("ERR_STSUBIR_GLOBAL:", err);
+              await safeSend(`❌ Falló el envío de ${tipoLower}: ${err?.message || "No se pudo descargar o procesar el sticker."}`, msg);
             }
-        }
+            return;
+      }
 
         // === COMANDO: !subiraudio (notas de voz y audios) ===
         if (lower === '!staudio') {
         await handleStAudio(sock, msg, remoteJid, recentAudioStickers);
         return;
       }
-      if (lower === '!subiraudio') {
+      if (lower === '!subiraudio' || lower.startsWith('!subiraudio ')) {
             if (channels.length === 0) {
                 return sock.sendMessage(remoteJid, { text: 'No tienes canales en la lista. Agrega uno primero con *!aggcanal*' }, { quoted: msg });
             }
 
+            const auArg = lower.slice(11).trim();
+            let targetCh = channels;
+            if (auArg) {
+                const picked = new Set();
+                const parts = auArg.split(/[\s,]+/).filter(Boolean);
+                for (const p of parts) {
+                    if (/^\d+$/.test(p)) {
+                        const chIdx = +p - 1;
+                        if (chIdx < 0 || chIdx >= channels.length) {
+                            return sock.sendMessage(remoteJid, { text: `Canal inválido: *${p}* (usa números del 1 al ${channels.length})` }, { quoted: msg });
+                        }
+                        picked.add(chIdx);
+                    } else if (/^\d+-\d+$/.test(p)) {
+                        const [a, b] = p.split('-').map(Number);
+                        if (a < 1 || b < 1 || a > channels.length || b > channels.length) {
+                            return sock.sendMessage(remoteJid, { text: `Rango inválido: *${p}* (usa números del 1 al ${channels.length})` }, { quoted: msg });
+                        }
+                        for (let i = Math.min(a, b); i <= Math.max(a, b); i++) picked.add(i - 1);
+                    } else {
+                        return sock.sendMessage(remoteJid, { text: `Formato inválido: *${p}* (ej: !subiraudio 1,2,3 o !subiraudio 1-3)` }, { quoted: msg });
+                    }
+                }
+                targetCh = [...picked].map(i => channels[i]);
+            }
+
             const ctx = msg.message.extendedTextMessage?.contextInfo;
             const quoted = ctx?.quotedMessage;
-            const audioMsg = quoted?.audioMessage;
+            const innerQuoted = quoted?.ephemeralMessage?.message || quoted?.viewOnceMessage?.message || quoted?.viewOnceMessageV2?.message || quoted;
+            const audioMsg = innerQuoted?.audioMessage || quoted?.audioMessage;
 
             if (!audioMsg) {
                 return sock.sendMessage(remoteJid, { text: 'Debes responder directamente a un *audio* o *nota de voz* con *!subiraudio*.' }, { quoted: msg });
             }
 
-            await sock.sendMessage(remoteJid, { text: `Subiendo audio a ${channels.length} canal(es)...` }, { quoted: msg });
+            const totalCh = targetCh.length;
+            const safeSend = async (text, quotedMsg = null) => {
+                try {
+                    return await sock.sendMessage(remoteJid, { text }, quotedMsg ? { quoted: quotedMsg } : {});
+                } catch {
+                    return await sock.sendMessage(remoteJid, { text }).catch(() => null);
+                }
+            };
+
+            const progMsg = await safeSend(`Subiendo audio en 0/${totalCh} canal/es`, msg);
 
             try {
                 const quotedMsgObj = {
                     key: { remoteJid, id: ctx.stanzaId, participant: ctx.participant },
-                    message: quoted
+                    message: innerQuoted || quoted
                 };
 
                 const buffer = await downloadMediaMessage(
@@ -1081,7 +1093,7 @@ const stArg=lower.slice(8).trim();let targetCh=channels;if(stArg){const chIdx=/^
                 let ok = 0;
                 let failed = [];
 
-                for (const ch of channels) {
+                for (const ch of targetCh) {
                     try {
                         await sock.sendMessage(ch.id, {
                             audio: buffer,
@@ -1089,21 +1101,36 @@ const stArg=lower.slice(8).trim();let targetCh=channels;if(stArg){const chIdx=/^
                             ptt: audioMsg.ptt !== undefined ? audioMsg.ptt : true
                         });
                         ok++;
+                        if (progMsg?.key) {
+                            await sock.sendMessage(remoteJid, {
+                                text: `Subiendo audio en ${ok}/${totalCh} canal/es`,
+                                edit: progMsg.key
+                            }).catch(() => {});
+                        }
                     } catch (e) {
                         console.error(`Error subiendo audio a ${ch.name}:`, e.message);
-                        failed.push(ch.name);
+                        failed.push(`${ch.name || ch.id}: ${e?.message || 'Error al enviar'}`);
                     }
                 }
 
-                let res = `Listo. Audio enviado a *${ok}/${channels.length}* canales.`;
-                if (failed.length > 0) {
-                    res += `\n\n*Fallaron:* ${failed.join(', ')}\n_(Verifica que la cuenta del bot sea administradora)_`;
+                if (failed.length === 0) {
+                    await safeSend(`✅ Audio subido exitosamente en ${ok}/${totalCh} canal/es`, msg);
+                } else if (ok > 0) {
+                    await safeSend(
+                        `⚠️ Audio subido en ${ok}/${totalCh} canal/es\n\n❌ Falló el envío en ${failed.length} canal/es:\n` + failed.map(f => `• ${f}`).join('\n'),
+                        msg
+                    );
+                } else {
+                    await safeSend(
+                        `❌ Falló el envío del audio (0/${totalCh} canal/es)\n\nMotivo:\n` + failed.map(f => `• ${f}`).join('\n'),
+                        msg
+                    );
                 }
-                return sock.sendMessage(remoteJid, { text: res }, { quoted: msg });
             } catch (err) {
                 console.error('Error descargando audio:', err);
-                return sock.sendMessage(remoteJid, { text: 'Error al descargar el audio. Intenta reenviarlo y volver a usar *!subiraudio*.' }, { quoted: msg });
+                await safeSend(`❌ Falló el envío del audio: ${err?.message || 'Intenta reenviarlo y volver a usar !subiraudio.'}`, msg);
             }
+            return;
         }
 
         // === COMANDO: !id ===
