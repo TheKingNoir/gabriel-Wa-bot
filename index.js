@@ -1,3 +1,9 @@
+process.on('unhandledRejection', (err) => {
+    console.error('[UNHANDLED]', err?.message || err);
+});
+process.on('uncaughtException', (err) => {
+    console.error('[UNCAUGHT]', err?.message || err);
+});
 const { handleStAudio } = require('./staudio');
 const IS_SUBBOT = process.env.SUBBOT_MODE === '1';
 const { startSubbot, initSubbots, getSubbotsStatus, restartAllSubbots, deleteSubbot, reconnectDisconnectedSubbots } = (IS_SUBBOT ? {} : require('./subbots'));
@@ -12,7 +18,11 @@ function saveBotCfg(cfg) {
     fs.writeFileSync(BOT_CFG_FILE, JSON.stringify(cfg, null, 2));
 }
 function getPrefix() {
-    const p = String(loadBotCfg().prefix || '!').trim();
+    const cfg = loadBotCfg();
+    const botKey = IS_SUBBOT ? String(process.env.SUBBOT_PHONE || 'subbot') : 'main';
+    const map = cfg.prefixes || {};
+    const val = (botKey in map) ? map[botKey] : (botKey === 'main' ? cfg.prefix : '!');
+    const p = String(val || '!').trim();
     return p || '!';
 }
 
@@ -35,6 +45,29 @@ function loadGroupsCfg() {
 function saveGroupsCfg(cfg) {
     fs.writeFileSync(GROUPS_FILE, JSON.stringify(cfg, null, 2));
 }
+function getPromoMessages(cfg) {
+    const map = (cfg.messages && typeof cfg.messages === 'object' && !Array.isArray(cfg.messages))
+        ? { ...cfg.messages }
+        : {};
+    if (Object.keys(map).length === 0 && cfg.message) {
+        map['1'] = cfg.message;
+    }
+    return Object.entries(map)
+        .filter(([k, v]) => /^\d+$/.test(k) && typeof v === 'string' && v.trim())
+        .sort((a, b) => Number(a[0]) - Number(b[0]))
+        .map(([k, v]) => ({ num: Number(k), text: v }));
+}
+function syncPromoMessages(cfg) {
+    const list = getPromoMessages(cfg);
+    const cleanMap = {};
+    for (const item of list) cleanMap[String(item.num)] = item.text;
+    cfg.messages = cleanMap;
+    cfg.message = list.length ? list[0].text : '';
+    if (typeof cfg.currentMsgIndex !== 'number' || cfg.currentMsgIndex < 0 || cfg.currentMsgIndex >= list.length) {
+        cfg.currentMsgIndex = 0;
+    }
+    return list;
+}
 function cleanNum(jid) {
     return String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 }
@@ -42,8 +75,7 @@ function getSenderNums(msg) {
     const k = msg.key || {};
     const nums = new Set();
     const rawJids = [k.participant, k.participantAlt, k.remoteJid, k.remoteJidAlt].filter(Boolean);
-    let lidMapObj = {};
-    try { lidMapObj = JSON.parse(fs.readFileSync('./lid_map.json', 'utf8')); } catch {}
+    const lidMapObj = (typeof lidMap === 'object' && lidMap) ? lidMap : {};
     for (const j of rawJids) {
         if (!j.endsWith('@g.us') && !j.endsWith('@newsletter')) {
             const n = cleanNum(j);
@@ -72,40 +104,49 @@ if (!global.__groupSchedulerStarted) {
         const s = global.__activeSock;
         if (!s) return;
         const cfg = loadGroupsCfg();
-        if (!cfg.promoActive || !cfg.message || !cfg.groups.length) return;
+        const promoMsgs = syncPromoMessages(cfg);
+        if (!cfg.promoActive || !promoMsgs.length || !cfg.groups.length) return;
 
         const totalBlocks = Math.ceil(cfg.groups.length / 5);
         if (cfg.currentBlock >= totalBlocks) cfg.currentBlock = 0;
+        if (cfg.currentMsgIndex >= promoMsgs.length) cfg.currentMsgIndex = 0;
 
+        const activeMsg = promoMsgs[cfg.currentMsgIndex];
         const start = cfg.currentBlock * 5;
         const blockGroups = cfg.groups.slice(start, start + 5);
-        console.log(`[SCHEDULER] Enviando mensaje al Bloque ${cfg.currentBlock + 1}/${totalBlocks} (${blockGroups.length} grupos)`);
+        console.log(`[SCHEDULER] Enviando Mensaje #${activeMsg.num} al Bloque ${cfg.currentBlock + 1}/${totalBlocks} (${blockGroups.length} grupos)`);
 
         let sentCount = 0;
-            const blockNum = cfg.currentBlock + 1;
-            for (const g of blockGroups) {
+        const blockNum = cfg.currentBlock + 1;
+        for (const g of blockGroups) {
             try {
-                await s.sendMessage(g.id, { text: cfg.message });
-                    sentCount++;
+                await s.sendMessage(g.id, { text: activeMsg.text });
+                sentCount++;
                 await new Promise(r => setTimeout(r, 2000));
             } catch (e) {
                 console.error('[SCHEDULER] Error enviando a', g.name, e.message);
             }
         }
 
-        
-         console.log('[MONITOR] Destino:', cfg.monitorGroup || 'NINGUNO');
-            if (cfg.monitorGroup) {
-             try {
-                 const icon = sentCount === blockGroups.length ? '✅' : '⚠️';
-                 await s.sendMessage(cfg.monitorGroup, {
-                     text: `PROMOCIÓN DE BLOQUE ${blockNum}:\n\nGrupos: ${sentCount}/${blockGroups.length} ${icon}`
-                 });
-             } catch (eMon) {
-                 console.error('[ERR_MONITOR]', eMon?.message || eMon);
-             }
-         }
-         cfg.currentBlock = (cfg.currentBlock + 1) % totalBlocks;
+        console.log('[MONITOR] Destino:', cfg.monitorGroup || 'NINGUNO');
+        if (cfg.monitorGroup) {
+            try {
+                const icon = sentCount === blockGroups.length ? '✅' : '⚠️';
+                await s.sendMessage(cfg.monitorGroup, {
+                    text: `PROMOCIÓN DE BLOQUE ${blockNum}/${totalBlocks} (Mensaje #${activeMsg.num}):\n\nGrupos: ${sentCount}/${blockGroups.length} ${icon}`
+                });
+            } catch (eMon) {
+                console.error('[ERR_MONITOR]', eMon?.message || eMon);
+            }
+        }
+
+        const nextBlock = cfg.currentBlock + 1;
+        if (nextBlock >= totalBlocks) {
+            cfg.currentBlock = 0;
+            cfg.currentMsgIndex = (cfg.currentMsgIndex + 1) % promoMsgs.length;
+        } else {
+            cfg.currentBlock = nextBlock;
+        }
         saveGroupsCfg(cfg);
     }, 20 * 60 * 1000); // Cada 1 hora
 }
@@ -141,7 +182,7 @@ function saveMap(lid, jid) {
             if (!mapSaveTimer) {
                 mapSaveTimer = setTimeout(() => {
                     mapSaveTimer = null;
-                    try { fs.writeFileSync(MAP_FILE, JSON.stringify(lidMap)); } catch {}
+                    fs.writeFile(MAP_FILE, JSON.stringify(lidMap), () => {});
                 }, 3000);
             }
         }
@@ -312,7 +353,8 @@ async function startBot() {
         for (const m of messages || []) recordGroupMsg(m);
     });
 
-                        sock.ev.on("messages.upsert", async ({ messages }) => {
+                        sock.ev.on("messages.upsert", async ({ messages, type }) => {
+            if (type && type !== 'notify') return;
                 for (const m of messages || []) {
                     try {
                         if (!m?.message || m.key?.fromMe) continue;
@@ -477,73 +519,71 @@ async function startBot() {
     if (lower === '!menu') {
             const botName = loadBotCfg().name || 'GABRIEL BOT';
             const p = getPrefix();
-            const menuText = `*MENÚ DE ${botName.toUpperCase()}*
+            const cfg = loadGroupsCfg();
+            const totalGroups = Array.isArray(cfg.groups) ? cfg.groups.length : 0;
+            const totalBlocks = Math.max(1, Math.ceil(totalGroups / 5));
+            const currentBlockNum = (Number(cfg.currentBlock || 0) % totalBlocks) + 1;
+            const promoMsgs = typeof getPromoMessages === 'function'
+                ? getPromoMessages(cfg)
+                : (cfg.message ? [{ num: 1, text: cfg.message }] : []);
+            const promoStatus = cfg.promoActive
+                ? `🟢 Activa (Bloque ${currentBlockNum}/${totalBlocks})`
+                : '🔴 Pausada';
+            const msgsStatus = promoMsgs.length > 0
+                ? `${promoMsgs.length} en secuencia`
+                : 'Ninguno';
 
-👑*CANALES:*
+            const upSec = Math.floor(process.uptime());
+            const upH = Math.floor(upSec / 3600);
+            const upM = Math.floor((upSec % 3600) / 60);
+            const uptimeStr = upH > 0 ? `${upH}h ${upM}m` : `${upM}m`;
 
-• *${p}canales*
-> Ver canales registrados.
-• *${p}aggcanal <enlace>*
-> Agregar un canal.
-• *${p}delcanal <enlace>*
-> Quitar un canal.
-• *${p}stsubir [núms]*
-> Subir sticker (normal o con sonido) a todos o a varios canales (ej: 1,2,3).
-• *${p}staudio*
-> Crear sticker con sonido (desde video o sticker + audio).
-• *${p}subiraudio [núms]*
-> Subir audio a todos o a varios canales (ej: 1,2,3).
-• *${p}id*
-> Ver número, JID y LID de un usuario.
+            const senderJid = msg.key?.participant || msg.key?.remoteJid || '';
+            const senderTag = senderJid ? '@' + senderJid.split('@')[0].split(':')[0] : (msg.pushName || 'usuario');
+            const mentions = (senderJid.endsWith('@s.whatsapp.net') || senderJid.endsWith('@lid')) ? [senderJid] : [];
 
-*👥 GRUPOS PROMOCIÓN:*
+            const menuText = [
+                `╭━━━〔 ${botName} 🪉 〕━━━╮`,
+                `┃ 👋 Hey  ${senderTag} !`,
+                `┃ ⚙️ Prefijo: \`${p}\`  |  ⏱️ ${uptimeStr}`,
+                `┃ 📢 Promo: ${promoStatus}`,
+                `┃ 👥 Grupos: ${totalGroups}  |  📡 Canales: ${channels.length}`,
+                `┃ 💬 Mensajes: ${msgsStatus}`,
+                '╰━━━━━━━━━━━━━━━━━━━━━╯',
+                '',
+                '> *📢 PROMOCIÓN Y GRUPOS*',
+                `┣ \`${p}grupos\` — Lista con ID y links`,
+                `┣ \`${p}mensaje [n] <txt>\` — Secuencia cada 20m`,
+                `┣ \`${p}delmensaje [n]\` — Borrar mensaje(s)`,
+                `┣ \`${p}scan\` — Sincronizar y limpiar listas`,
+                `┣ \`${p}iniciar\` / \`${p}detener\` — Control de ciclo`,
+                `┗ \`${p}monitor\` — Fijar grupo de reportes`,
+                '',
+                '> *📡 CANALES, STICKERS Y AUDIOS*',
+                `┣ \`${p}staudio\` — Crear sticker con sonido`,
+                `┣ \`${p}stsubir\` — Subir stickers a canales`,
+                `┣ \`${p}subiraudio\` — Subir audios a canales`,
+                `┣ \`${p}canales\` — Canales registrados`,
+                `┣ \`${p}aggcanal <link>\` — Añadir canal`,
+                `┗ \`${p}delcanal <n>\` — Quitar canal`,
+                '',
+                '> *🛡️ ADMINISTRACIÓN*',
+                `┣ \`${p}promover\` / \`${p}remover\` — Admins del bot`,
+                `┣ \`${p}setprefix <p>\` — Cambiar prefijo`,
+                `┣ \`${p}newbanner\` / \`${p}newbannerall\` — Cambiar banner`,
+                `┗ \`${p}setname <txt>\` — Cambiar nombre`,
+                '',
+                `_🪉 Powered by ${botName} • v2.0_`
+            ].join('\n');
 
-• *${p}grupos*
-> Ver bloques de grupos y mensaje activo.
-• *${p}agggrupo <enlace>*
-> Unirse y añadir grupo al bloque.
-• *${p}delgrupo <enlace>*
-> Eliminar grupo y reordenar bloques.
-• *${p}mensaje <texto>*
-> Guardar mensaje para envío cada 20 minutos.
-• *${p}delmensaje*
-> Borrar mensaje y pausar envíos.
-• *${p}promocionar*
-> Iniciar ciclo de promoción cada 20 minutos.
-• *${p}stoppromo*
-> Detener ciclo de promoción.
-• *${p}monitor*
-> Elegir este grupo para informes de promoción.
-
-*🪪 PERMISOS Y DISEÑO (OWNER):*
-
-• *${p}promover <núm/@mención>*
-> Autorizar usuario.
-• *${p}remover <núm/@mención>*
-> Quitar permiso.
-• *${p}admins*
-> Ver usuarios autorizados.
-• *${p}newbanner*
-> Cambiar imagen del menú.
-• *${p}nombre <texto>*
-> Cambiar nombre del bot.
-• *${p}setprefix <prefijo>*
-> Cambiar prefijo del bot.
-
-© ${botName.toUpperCase()} 2027`;
             if (fs.existsSync(BANNER_FILE)) {
-                try {
-                    await sock.sendMessage(remoteJid, {
-                        image: fs.readFileSync(BANNER_FILE),
-                        mimetype: 'image/jpeg',
-                        caption: menuText
-                    }, { quoted: msg });
-                } catch (e) {
-                    console.error('ERR_MENU_IMG:', e?.message || e);
-                    await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
-                }
+                await sock.sendMessage(remoteJid, {
+                    image: fs.readFileSync(BANNER_FILE),
+                    caption: menuText,
+                    mentions
+                }, { quoted: msg });
             } else {
-                await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
+                await sock.sendMessage(remoteJid, { text: menuText, mentions }, { quoted: msg });
             }
             return;
         }
@@ -707,6 +747,162 @@ async function startBot() {
             return sock.sendMessage(remoteJid, { text: `Nombre del bot actualizado a: *${nuevoNombre}*` }, { quoted: msg });
         }
 
+        // === COMANDO: !scan (Solo Owner) ===
+        if (lower === '!scan') {
+            if (!isAuthorized(msg)) {
+                return sock.sendMessage(remoteJid, { text: 'Solo el Owner o admins promovidos pueden ejecutar este comando.' }, { quoted: msg });
+            }
+            await sock.sendMessage(remoteJid, { text: '🔍 Escaneando grupos y canales... Espera un momento.' }, { quoted: msg });
+
+            // 1. Escanear grupos (agregar nuevos + limpiar en los que ya no está)
+            const cfg = loadGroupsCfg();
+            const botCfg = loadBotCfg();
+            const allGroups = Array.isArray(cfg.groups) ? cfg.groups : [];
+            const monitorIds = new Set([
+                cfg.monitorJid, cfg.monitorGroup, cfg.monitor,
+                botCfg.monitorJid, botCfg.monitorGroup, botCfg.monitor
+            ].filter(Boolean));
+
+            let participating = null;
+            let groupScanErr = null;
+            try {
+                participating = await sock.groupFetchAllParticipating();
+            } catch (e) {
+                groupScanErr = e?.message || String(e);
+            }
+
+            const keptGroups = [];
+            const removedGroups = [];
+            const addedGroups = [];
+
+            if (!groupScanErr && participating) {
+                const activeGroupIds = new Set(Object.keys(participating));
+                const existingIds = new Set();
+
+                for (const g of allGroups) {
+                    if (activeGroupIds.has(g.id)) {
+                        const meta = participating[g.id];
+                        if (meta?.subject) g.name = meta.subject;
+                        keptGroups.push(g);
+                        existingIds.add(g.id);
+                    } else {
+                        removedGroups.push(g);
+                    }
+                }
+
+                // Agregar grupos nuevos en los que está el bot
+                for (const [gid, meta] of Object.entries(participating)) {
+                    if (existingIds.has(gid)) continue;
+                    if (monitorIds.has(gid)) continue;
+                    if (meta?.isCommunity) continue;
+
+                    let inviteCode = '';
+                    try {
+                        inviteCode = (await sock.groupInviteCode(gid)) || '';
+                    } catch {
+                        inviteCode = '';
+                    }
+                    const newEntry = {
+                        id: gid,
+                        name: meta?.subject || 'Sin nombre',
+                        inviteCode
+                    };
+                    keptGroups.push(newEntry);
+                    addedGroups.push(newEntry);
+                }
+
+                if (removedGroups.length > 0 || addedGroups.length > 0) {
+                    cfg.groups = keptGroups;
+                    saveGroupsCfg(cfg);
+                }
+            } else {
+                keptGroups.push(...allGroups);
+            }
+
+            // 2. Escanear canales
+            const keptChannels = [];
+            const removedChannels = [];
+            for (const c of channels) {
+                let inChannel = false;
+                try {
+                    if (typeof sock.newsletterMetadata === 'function') {
+                        const meta = await sock.newsletterMetadata('jid', c.id);
+                        const role = String(meta?.viewer_metadata?.role || meta?.role || '').toUpperCase();
+                        if (['OWNER', 'ADMIN', 'SUBSCRIBER'].includes(role)) {
+                            inChannel = true;
+                        }
+                    } else {
+                        inChannel = true;
+                    }
+                } catch {
+                    inChannel = false;
+                }
+                if (inChannel) {
+                    keptChannels.push(c);
+                } else {
+                    removedChannels.push(c);
+                }
+            }
+
+            if (removedChannels.length > 0) {
+                channels.splice(0, channels.length, ...keptChannels);
+                saveChannels();
+            }
+
+            // 3. Armar reporte con Nombre, ID y Link
+            const lines = [];
+            lines.push('✅ *ESCANEO COMPLETADO*');
+            lines.push('');
+            if (groupScanErr) {
+                lines.push(`⚠️ Error al consultar grupos: ${groupScanErr}`);
+            } else {
+                lines.push(`👥 *Grupos:* +${addedGroups.length} agregados | -${removedGroups.length} eliminados | ${keptGroups.length} activos`);
+            }
+            lines.push(`📢 *Canales:* -${removedChannels.length} eliminados | ${keptChannels.length} activos`);
+
+            if (addedGroups.length > 0) {
+                lines.push('');
+                lines.push('🆕 *GRUPOS AGREGADOS:*');
+                for (const g of addedGroups) {
+                    const link = g.inviteCode ? `https://chat.whatsapp.com/${g.inviteCode}` : 'Sin enlace (bot no es admin)';
+                    lines.push(`Nombre del grupo: ${g.name || 'Sin nombre'}\nID: ${g.id}\nLink: ${link}`);
+                    lines.push('');
+                }
+            }
+
+            if (removedGroups.length > 0) {
+                lines.push('');
+                lines.push('🗑️ *GRUPOS ELIMINADOS:*');
+                for (const g of removedGroups) {
+                    const link = g.inviteCode ? `https://chat.whatsapp.com/${g.inviteCode}` : 'Sin enlace';
+                    lines.push(`Nombre del grupo: ${g.name || 'Sin nombre'}\nID: ${g.id}\nLink: ${link}`);
+                    lines.push('');
+                }
+            }
+
+            if (removedChannels.length > 0) {
+                lines.push('');
+                lines.push('🗑️ *CANALES ELIMINADOS:*');
+                for (const c of removedChannels) {
+                    const link = c.inviteCode ? `https://whatsapp.com/channel/${c.inviteCode}` : 'Sin enlace';
+                    lines.push(`Nombre del canal: ${c.name || 'Sin nombre'}\nID: ${c.id}\nLink: ${link}`);
+                    lines.push('');
+                }
+            }
+
+            if (addedGroups.length === 0 && removedGroups.length === 0 && removedChannels.length === 0 && !groupScanErr) {
+                lines.push('');
+                lines.push('✨ Todo al día: no hubo grupos nuevos ni eliminados.');
+            }
+
+            const fullText = lines.join('\n').trim();
+            const maxLen = 3500;
+            for (let i = 0; i < fullText.length; i += maxLen) {
+                await sock.sendMessage(remoteJid, { text: fullText.slice(i, i + maxLen) }, { quoted: i === 0 ? msg : undefined });
+            }
+            return;
+        }
+
         // === COMANDO: !setprefix <prefijo> (Solo Owner) ===
         if (lower.startsWith('!setprefix')) {
             if (!isOwner(msg)) {
@@ -721,13 +917,16 @@ async function startBot() {
                 return sock.sendMessage(remoteJid, { text: 'El prefijo debe tener entre 1 y 3 caracteres y sin espacios.' }, { quoted: msg });
             }
             const cfg = loadBotCfg();
-            cfg.prefix = newPrefix;
+            const botKey = IS_SUBBOT ? String(process.env.SUBBOT_PHONE || 'subbot') : 'main';
+            if (!cfg.prefixes || typeof cfg.prefixes !== 'object') cfg.prefixes = {};
+            cfg.prefixes[botKey] = newPrefix;
+            if (!IS_SUBBOT) cfg.prefix = newPrefix;
             saveBotCfg(cfg);
             return sock.sendMessage(remoteJid, { text: `Prefijo actualizado a *${newPrefix}* ✅\nAhora usa *${newPrefix}menu* para ver los comandos.` }, { quoted: msg });
         }
 
         // === COMANDO: !newbanner (Solo Owner) ===
-        if (lower === '!newbanner') {
+        if (lower === '!newbanner' || lower === '!newbannerall') {
             if (!isOwner(msg)) {
                 return sock.sendMessage(remoteJid, { text: 'Solo el Owner puede cambiar el banner.' }, { quoted: msg });
             }
@@ -748,8 +947,27 @@ async function startBot() {
                     {},
                     { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
                 );
-                fs.writeFileSync(BANNER_FILE, imgBuf);
-                return sock.sendMessage(remoteJid, { text: 'Banner actualizado correctamente. Usa *!menu* para verlo.' }, { quoted: msg });
+                if (lower === '!newbannerall') {
+                const _path = require('path');
+                fs.writeFileSync(_path.join(__dirname, 'banner.jpg'), imgBuf);
+                let subCount = 0;
+                const subsDir = _path.join(__dirname, 'subbots');
+                if (fs.existsSync(subsDir)) {
+                    for (const entry of fs.readdirSync(subsDir, { withFileTypes: true })) {
+                        if (entry.isDirectory()) {
+                            try {
+                                fs.writeFileSync(_path.join(subsDir, entry.name, 'banner.jpg'), imgBuf);
+                                subCount++;
+                            } catch {}
+                        }
+                    }
+                }
+                return sock.sendMessage(remoteJid, {
+                    text: `✅ Banner global actualizado en el bot principal y en *${subCount}* subbot(s). Usa *${getPrefix()}menu* para verlo.`
+                }, { quoted: msg });
+            }
+            fs.writeFileSync(BANNER_FILE, imgBuf);
+            return sock.sendMessage(remoteJid, { text: `✅ Banner actualizado correctamente. Usa *${getPrefix()}menu* para verlo.` }, { quoted: msg });
             } catch (err) {
                 console.error('ERR_NEWBANNER:', err);
                 return sock.sendMessage(remoteJid, { text: 'Error al guardar la imagen del banner.' }, { quoted: msg });
@@ -768,7 +986,7 @@ async function startBot() {
 
             if (mentioned && mentioned.endsWith('@lid')) {
                 try {
-                    const lm = JSON.parse(fs.readFileSync('./lid_map.json', 'utf8'));
+                    const lm = (typeof lidMap === 'object' && lidMap) ? lidMap : {};
                     if (lm[mentioned]) targetNum = cleanNum(lm[mentioned]);
                 } catch {}
             }
@@ -800,16 +1018,20 @@ async function startBot() {
             const totalBlocks = Math.ceil(cfg.groups.length / 5);
             let out = `*GRUPOS PROGRAMADOS (${cfg.groups.length})*\n`;
             out += `Próximo bloque a enviar: *Bloque ${(cfg.currentBlock % totalBlocks) + 1}*\n`;
-            out += `Mensaje activo: ${cfg.message ? 'Sí' : 'No (usa !mensaje)'}\n\n`;
+            const _pMsgs = getPromoMessages(cfg); const _actMsg = _pMsgs[(cfg.currentMsgIndex || 0) % Math.max(1, _pMsgs.length)]; out += `Mensajes activos: ${_pMsgs.length ? `${_pMsgs.length} (En turno: Mensaje #${_actMsg.num})` : 'No (usa !mensaje)'}\n\n`;
             for (let b = 0; b < totalBlocks; b++) {
                 out += `*— Bloque ${b + 1} —*\n`;
                 const slice = cfg.groups.slice(b * 5, b * 5 + 5);
                 slice.forEach((g, idx) => {
-                    out += `${b * 5 + idx + 1}. ${g.name}\n`;
+                    const link = g.inviteCode ? `https://chat.whatsapp.com/${g.inviteCode}` : 'Sin enlace';
+                    out += `${b * 5 + idx + 1}. Nombre del grupo: *${g.name || 'Sin nombre'}*\nID: \`${g.id}\`\nLink: ${link}\n\n`;
                 });
-                out += '\n';
             }
-            return sock.sendMessage(remoteJid, { text: out.trim() }, { quoted: msg });
+            const fullGrupos = out.trim();
+            for (let i = 0; i < fullGrupos.length; i += 3500) {
+                await sock.sendMessage(remoteJid, { text: fullGrupos.slice(i, i + 3500) }, { quoted: i === 0 ? msg : undefined });
+            }
+            return;
         }
 
         // === COMANDO: !agggrupo <enlace> ===
@@ -865,23 +1087,84 @@ async function startBot() {
         }
 
         // === COMANDO: !mensaje <texto> ===
-        if (lower.startsWith('!mensaje')) {
-            const msgText = text.slice(8).trim();
-            if (!msgText) {
-                return sock.sendMessage(remoteJid, { text: 'Escribe el mensaje después del comando.\nEjemplo: *!mensaje Hola a todos*' }, { quoted: msg });
-            }
+        if (lower === '!mensaje' || lower.startsWith('!mensaje ')) {
+            const p = getPrefix();
+            const rawArg = text.slice(8).trim();
             const cfg = loadGroupsCfg();
-            cfg.message = msgText;
+            const list = syncPromoMessages(cfg);
+
+            // Sin argumentos: listar mensajes programados
+            if (!rawArg) {
+                if (list.length === 0) {
+                    return sock.sendMessage(remoteJid, {
+                        text: `No hay mensajes programados.\n\nEjemplos:\n*${p}mensaje Hola a todos* (Mensaje 1)\n*${p}mensaje 2 Segundo texto* (Mensaje 2)`
+                    }, { quoted: msg });
+                }
+                const currIdx = cfg.currentMsgIndex % list.length;
+                const summary = list.map((item, idx) => {
+                    const mark = idx === currIdx ? ' ▶️ *(En turno)*' : '';
+                    const preview = item.text.length > 140 ? item.text.slice(0, 140) + '...' : item.text;
+                    return `*Mensaje ${item.num}*${mark}:\n${preview}`;
+                }).join('\n\n');
+                return sock.sendMessage(remoteJid, {
+                    text: `📋 *MENSAJES PROGRAMADOS (${list.length}):*\n\n${summary}\n\nUsa *${p}mensaje <n> <texto>* para agregar/editar o *${p}delmensaje <n>* para borrar uno.`
+                }, { quoted: msg });
+            }
+
+            let slot = 1;
+            let msgText = rawArg;
+            const numOnly = rawArg.match(/^(\d+)$/);
+            if (numOnly) {
+                return sock.sendMessage(remoteJid, {
+                    text: `Escribe el texto después del número.\nEjemplo: *${p}mensaje ${numOnly[1]} Tu texto aquí*`
+                }, { quoted: msg });
+            }
+            const numMatch = rawArg.match(/^(\d+)\s+([\s\S]+)$/);
+            if (numMatch) {
+                slot = parseInt(numMatch[1], 10);
+                msgText = numMatch[2].trim();
+                if (slot < 1) {
+                    return sock.sendMessage(remoteJid, { text: 'El número de mensaje debe ser 1 o mayor.' }, { quoted: msg });
+                }
+            }
+
+            if (!cfg.messages || typeof cfg.messages !== 'object' || Array.isArray(cfg.messages)) {
+                cfg.messages = {};
+                if (cfg.message) cfg.messages['1'] = cfg.message;
+            }
+            cfg.messages[String(slot)] = msgText;
+            const updated = syncPromoMessages(cfg);
             saveGroupsCfg(cfg);
-            return sock.sendMessage(remoteJid, { text: 'Mensaje programado guardado. Se enviará automáticamente cada 20 minutos por bloques de 5 grupos.' }, { quoted: msg });
+
+            return sock.sendMessage(remoteJid, {
+                text: `✅ *Mensaje ${slot}* guardado.\nTotal en secuencia: *${updated.length}* mensaje(s).\nAl completar todos los bloques con un mensaje, pasará automáticamente al siguiente.`
+            }, { quoted: msg });
         }
 
         // === COMANDO: !delmensaje ===
-        if (lower === '!delmensaje') {
+        if (lower === '!delmensaje' || lower.startsWith('!delmensaje ')) {
+            const rawArg = text.slice(11).trim();
             const cfg = loadGroupsCfg();
+            syncPromoMessages(cfg);
+
+            if (rawArg && /^\d+$/.test(rawArg)) {
+                const slot = String(parseInt(rawArg, 10));
+                if (!cfg.messages || !cfg.messages[slot]) {
+                    return sock.sendMessage(remoteJid, { text: `No existe un Mensaje ${slot} guardado.` }, { quoted: msg });
+                }
+                delete cfg.messages[slot];
+                const remaining = syncPromoMessages(cfg);
+                saveGroupsCfg(cfg);
+                return sock.sendMessage(remoteJid, {
+                    text: `🗑️ *Mensaje ${slot}* eliminado. Quedan *${remaining.length}* mensaje(s) en la secuencia.`
+                }, { quoted: msg });
+            }
+
+            cfg.messages = {};
             cfg.message = '';
+            cfg.currentMsgIndex = 0;
             saveGroupsCfg(cfg);
-            return sock.sendMessage(remoteJid, { text: 'Mensaje programado eliminado. Los envíos automáticos quedan pausados.' }, { quoted: msg });
+            return sock.sendMessage(remoteJid, { text: '🗑️ Todos los mensajes programados fueron eliminados. Los envíos automáticos quedan pausados.' }, { quoted: msg });
         }
 
         // === COMANDO: !canales ===
@@ -889,8 +1172,15 @@ async function startBot() {
             if (channels.length === 0) {
                 return sock.sendMessage(remoteJid, { text: 'No hay canales guardados.\nUsa: *!aggcanal https://whatsapp.com/channel/...*' }, { quoted: msg });
             }
-            const list = channels.map((c, i) => `${i + 1}. *${c.name}*\n   ID: \`${c.id}\``).join('\n\n');
-            return sock.sendMessage(remoteJid, { text: `*Canales registrados (${channels.length}):*\n\n${list}` }, { quoted: msg });
+            const list = channels.map((c, i) => {
+                const link = c.inviteCode ? `https://whatsapp.com/channel/${c.inviteCode}` : 'Sin enlace';
+                return `${i + 1}. Nombre del canal: *${c.name || 'Sin nombre'}*\nID: \`${c.id}\`\nLink: ${link}`;
+            }).join('\n\n');
+            const fullCanales = `*Canales registrados (${channels.length}):*\n\n${list}`;
+            for (let i = 0; i < fullCanales.length; i += 3500) {
+                await sock.sendMessage(remoteJid, { text: fullCanales.slice(i, i + 3500) }, { quoted: i === 0 ? msg : undefined });
+            }
+            return;
         }
 
         // === COMANDO: !aggcanal <enlace> ===
