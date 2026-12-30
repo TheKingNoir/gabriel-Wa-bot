@@ -11,6 +11,10 @@ function loadBotCfg() {
 function saveBotCfg(cfg) {
     fs.writeFileSync(BOT_CFG_FILE, JSON.stringify(cfg, null, 2));
 }
+function getPrefix() {
+    const p = String(loadBotCfg().prefix || '!').trim();
+    return p || '!';
+}
 
 
 // === SISTEMA DE PERMISOS Y GRUPOS PROGRAMADOS ===
@@ -127,13 +131,19 @@ function cleanId(id) {
     return id.split(':')[0] + '@' + id.split('@')[1];
 }
 
+let mapSaveTimer = null;
 function saveMap(lid, jid) {
     const cLid = cleanId(lid);
     const cJid = cleanId(jid);
     if (cLid?.endsWith('@lid') && cJid?.endsWith('@s.whatsapp.net')) {
         if (lidMap[cLid] !== cJid) {
             lidMap[cLid] = cJid;
-            fs.writeFileSync(MAP_FILE, JSON.stringify(lidMap, null, 2));
+            if (!mapSaveTimer) {
+                mapSaveTimer = setTimeout(() => {
+                    mapSaveTimer = null;
+                    try { fs.writeFileSync(MAP_FILE, JSON.stringify(lidMap)); } catch {}
+                }, 3000);
+            }
         }
     }
 }
@@ -151,7 +161,9 @@ async function startBot() {
         version,
         logger: pino({ level: 'silent' }),
         auth: state,
-        browser: ['Ubuntu', 'Chrome', '20.0.04']
+        browser: ['Ubuntu', 'Chrome', '20.0.04'],
+        syncFullHistory: false,
+        keepAliveIntervalMs: 30000
     });
 
     if (!sock.authState.creds.registered) {
@@ -168,13 +180,13 @@ async function startBot() {
     sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
         if (connection === 'close') {
             const code = lastDisconnect?.error?.output?.statusCode;
-            const shouldReconnect = code !== DisconnectReason.loggedOut;
+            const shouldReconnect = code !== DisconnectReason.loggedOut && code !== DisconnectReason.forbidden && code !== 401 && code !== 403;
             console.log(`[${IS_SUBBOT ? 'SUBBOT:' + process.env.SUBBOT_PHONE : 'MAIN'}] Conexión cerrada (code=${code || 'unknown'}, reconnect=${shouldReconnect})`);
             if (shouldReconnect) {
                 if (IS_SUBBOT) process.send?.({ type: 'reconnecting' });
                 if (!reconnecting) {
                     reconnecting = true;
-                    setTimeout(() => startBot(), 4000);
+                    setTimeout(() => startBot(), 8000);
                 }
             } else if (IS_SUBBOT) {
                 process.send?.({ type: 'loggedOut' });
@@ -372,8 +384,19 @@ async function startBot() {
 
         const remoteJid = msg.key.remoteJid;
         const mContent = msg.message?.ephemeralMessage?.message || msg.message?.viewOnceMessage?.message || msg.message;
-    const text = (mContent?.conversation || mContent?.extendedTextMessage?.text || mContent?.imageMessage?.caption || mContent?.videoMessage?.caption || '').trim();
-        const lower = text.toLowerCase(); if (IS_SUBBOT && /^!(serbot|bots|restartbots|delbot|delsesion)(\s|$)/.test(lower.trim())) return sock.sendMessage(remoteJid, { text: 'Solo el bot principal puede usar este comando.' }, { quoted: msg });
+    const rawText = (mContent?.conversation || mContent?.extendedTextMessage?.text || mContent?.imageMessage?.caption || mContent?.videoMessage?.caption || '').trim();
+        const activePrefix = getPrefix();
+        let text = rawText;
+        let lower = rawText.toLowerCase();
+        if (activePrefix !== '!') {
+            if (rawText.toLowerCase().startsWith(activePrefix.toLowerCase())) {
+                text = '!' + rawText.slice(activePrefix.length);
+                lower = text.toLowerCase();
+            } else if (rawText.startsWith('!')) {
+                lower = '\u200b' + rawText.toLowerCase();
+            }
+        }
+         if (IS_SUBBOT && /^!(serbot|bots|restartbots|delbot|delsesion)(\s|$)/.test(lower.trim())) return sock.sendMessage(remoteJid, { text: 'Solo el bot principal puede usar este comando.' }, { quoted: msg });
 
         
         // === COMANDO: !menu (público para cualquiera) ===
@@ -453,57 +476,75 @@ async function startBot() {
     }
     if (lower === '!menu') {
             const botName = loadBotCfg().name || 'GABRIEL BOT';
+            const p = getPrefix();
             const menuText = `*MENÚ DE ${botName.toUpperCase()}*
 
 👑*CANALES:*
 
-• *!canales*
+• *${p}canales*
 > Ver canales registrados.
-• *!aggcanal <enlace>*
+• *${p}aggcanal <enlace>*
 > Agregar un canal.
-• *!delcanal <enlace>*
+• *${p}delcanal <enlace>*
 > Quitar un canal.
-• *!stsubir [núms]*
+• *${p}stsubir [núms]*
 > Subir sticker (normal o con sonido) a todos o a varios canales (ej: 1,2,3).
-• *!staudio*
+• *${p}staudio*
 > Crear sticker con sonido (desde video o sticker + audio).
-• *!subiraudio [núms]*
+• *${p}subiraudio [núms]*
 > Subir audio a todos o a varios canales (ej: 1,2,3).
-• *!id*
+• *${p}id*
 > Ver número, JID y LID de un usuario.
 
 *👥 GRUPOS PROMOCIÓN:*
 
-• *!grupos*
+• *${p}grupos*
 > Ver bloques de grupos y mensaje activo.
-• *!agggrupo <enlace>*
+• *${p}agggrupo <enlace>*
 > Unirse y añadir grupo al bloque.
-• *!delgrupo <enlace>*
+• *${p}delgrupo <enlace>*
 > Eliminar grupo y reordenar bloques.
-• *!mensaje <texto>*
+• *${p}mensaje <texto>*
 > Guardar mensaje para envío cada 20 minutos.
-• *!delmensaje*
+• *${p}delmensaje*
 > Borrar mensaje y pausar envíos.
-• *!promocionar*
+• *${p}promocionar*
 > Iniciar ciclo de promoción cada 20 minutos.
-• *!stoppromo*
+• *${p}stoppromo*
 > Detener ciclo de promoción.
+• *${p}monitor*
+> Elegir este grupo para informes de promoción.
 
 *🪪 PERMISOS Y DISEÑO (OWNER):*
 
-• *!promover <núm/@mención>*
+• *${p}promover <núm/@mención>*
 > Autorizar usuario.
-• *!remover <núm/@mención>*
+• *${p}remover <núm/@mención>*
 > Quitar permiso.
-• *!admins*
+• *${p}admins*
 > Ver usuarios autorizados.
-• *!newbanner*
+• *${p}newbanner*
 > Cambiar imagen del menú.
-• *!nombre <texto>*
+• *${p}nombre <texto>*
 > Cambiar nombre del bot.
+• *${p}setprefix <prefijo>*
+> Cambiar prefijo del bot.
 
 © ${botName.toUpperCase()} 2027`;
-            await sock.sendMessage(remoteJid, { text: menuText });
+            if (fs.existsSync(BANNER_FILE)) {
+                try {
+                    await sock.sendMessage(remoteJid, {
+                        image: fs.readFileSync(BANNER_FILE),
+                        mimetype: 'image/jpeg',
+                        caption: menuText
+                    }, { quoted: msg });
+                } catch (e) {
+                    console.error('ERR_MENU_IMG:', e?.message || e);
+                    await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
+                }
+            } else {
+                await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
+            }
             return;
         }
 
@@ -666,14 +707,33 @@ async function startBot() {
             return sock.sendMessage(remoteJid, { text: `Nombre del bot actualizado a: *${nuevoNombre}*` }, { quoted: msg });
         }
 
+        // === COMANDO: !setprefix <prefijo> (Solo Owner) ===
+        if (lower.startsWith('!setprefix')) {
+            if (!isOwner(msg)) {
+                return sock.sendMessage(remoteJid, { text: 'Solo el Owner puede cambiar el prefijo del bot.' }, { quoted: msg });
+            }
+            const newPrefix = text.slice(10).trim();
+            const curr = getPrefix();
+            if (!newPrefix) {
+                return sock.sendMessage(remoteJid, { text: `Prefijo actual: *${curr}*\nUso: *${curr}setprefix <nuevo_prefijo>*\nEjemplo: *${curr}setprefix .*` }, { quoted: msg });
+            }
+            if (newPrefix.length > 3 || /\s/.test(newPrefix)) {
+                return sock.sendMessage(remoteJid, { text: 'El prefijo debe tener entre 1 y 3 caracteres y sin espacios.' }, { quoted: msg });
+            }
+            const cfg = loadBotCfg();
+            cfg.prefix = newPrefix;
+            saveBotCfg(cfg);
+            return sock.sendMessage(remoteJid, { text: `Prefijo actualizado a *${newPrefix}* ✅\nAhora usa *${newPrefix}menu* para ver los comandos.` }, { quoted: msg });
+        }
+
         // === COMANDO: !newbanner (Solo Owner) ===
         if (lower === '!newbanner') {
             if (!isOwner(msg)) {
                 return sock.sendMessage(remoteJid, { text: 'Solo el Owner puede cambiar el banner.' }, { quoted: msg });
             }
-            const ctx = msg.message.extendedTextMessage?.contextInfo;
+            const ctx = mContent?.extendedTextMessage?.contextInfo;
             const quotedImg = ctx?.quotedMessage?.imageMessage;
-            const directImg = msg.message.imageMessage;
+            const directImg = mContent?.imageMessage;
 
             if (!quotedImg && !directImg) {
                 return sock.sendMessage(remoteJid, { text: 'Envía una foto con *!newbanner* o responde a una foto con *!newbanner*.' }, { quoted: msg });
